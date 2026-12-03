@@ -1,5 +1,6 @@
 <script lang="ts">
     import { convertFileSrc } from "@tauri-apps/api/core"
+    import { tick } from "svelte"
     import { cubicOut, linear } from "svelte/easing"
     import { Tween, prefersReducedMotion } from "svelte/motion"
     import { fade, fly } from "svelte/transition"
@@ -27,6 +28,7 @@
     import Options from "$lib/components/Options.svelte"
     import Prompt from "$lib/components/Prompt.svelte"
     import Reason from "$lib/components/Reason.svelte"
+    import Settings from "$lib/components/Settings.svelte"
     import {
         count,
         linux,
@@ -102,6 +104,16 @@
     /// Options is open. How the window looks, so it is this screen's to keep.
     let options = $state(false)
 
+    /// The Settings are shown in the panel, in place of the Options.
+    let settings = $state(false)
+
+    /// Back from the Settings, to the row that led there.
+    async function back() {
+        settings = false
+        await tick()
+        document.querySelector<HTMLElement>("[data-settings]")?.focus()
+    }
+
     /// The button that opens Options.
     let opener = $state<HTMLButtonElement>()
 
@@ -110,6 +122,7 @@
     function close() {
         if (!options) return
         options = false
+        settings = false
         // Still in the popover as it fades out, or already nowhere.
         const focused = document.activeElement
         if (
@@ -124,6 +137,9 @@
     /// themselves when the run is over. The prints start as the ready
     /// screen's.
     function start() {
+        // Rust would refuse this import: the button looks again instead.
+        if (refused) return tell("rescan")
+
         close()
         dealt = photos.still.map(({ key }) => key)
         oldest = 2
@@ -390,6 +406,12 @@
 
     // Nothing about the route can change while files are moving along it.
     const busy = $derived(view.screen === "importing")
+
+    /// The import on offer is one Rust would not start (see `blind` in
+    /// flow.ts): there is nothing to press but Check again.
+    const refused = $derived(
+        view.screen === "ready" && view.warning?.tone === "stop",
+    )
 
     /// A menu whenever there is another phone to choose, so a phone that never
     /// gets ready can be left for one that is.
@@ -686,21 +708,35 @@
                             </p>
                         {/key}
 
-                        <Button
-                            variant="main"
-                            size="large"
-                            onclick={start}
-                            title={`Import (${shownEnter})`}
-                            aria-keyshortcuts={enter}
-                            class="mt-6"
-                        >
-                            <ArrowDownToLine
-                                size={16}
-                                strokeWidth={2}
-                                aria-hidden="true"
-                            />
-                            Import {count(view.items)}
-                        </Button>
+                        {#if refused}
+                            <Button
+                                variant="main"
+                                size="large"
+                                onclick={() => tell("rescan")}
+                                title={`Check the camera roll again (${shownEnter})`}
+                                aria-keyshortcuts={enter}
+                                class="mt-6"
+                            >
+                                <RotateCw size={16} aria-hidden="true" />
+                                Check again
+                            </Button>
+                        {:else}
+                            <Button
+                                variant="main"
+                                size="large"
+                                onclick={start}
+                                title={`Import (${shownEnter})`}
+                                aria-keyshortcuts={enter}
+                                class="mt-6"
+                            >
+                                <ArrowDownToLine
+                                    size={16}
+                                    strokeWidth={2}
+                                    aria-hidden="true"
+                                />
+                                Import {count(view.items)}
+                            </Button>
+                        {/if}
                     {:else if view.screen === "counting"}
                         <p class="{hero} text-muted">
                             {count(Math.round(found.current))}
@@ -817,12 +853,18 @@
                     <!-- The icon sits in the text, so balanced lines centre with it. -->
                     <p
                         class="my-4 text-sm text-balance {view.warning.tone ===
-                        'short'
-                            ? 'font-medium text-orange-11'
-                            : 'text-muted'}"
+                        'note'
+                            ? 'text-muted'
+                            : 'font-medium text-orange-11'}"
                     >
                         {#if view.warning.tone === "short"}
                             <HardDrive
+                                size={16}
+                                class="mr-1 inline align-[-3px]"
+                                aria-hidden="true"
+                            />
+                        {:else if view.warning.tone === "stop"}
+                            <TriangleAlert
                                 size={16}
                                 class="mr-1 inline align-[-3px]"
                                 aria-hidden="true"
@@ -910,16 +952,26 @@
     <div
         role="dialog"
         id="{id}-options"
-        aria-label="Options"
+        aria-label={settings ? "Settings" : "Options"}
         data-popover
         transition:fly={{ y: 8, duration: still ? 0 : 150 }}
         class="fixed right-3 bottom-14 left-3 z-50 max-h-[calc(100vh-var(--spacing)*17)] overflow-y-auto rounded-xl border border-line bg-canvas shadow-xl"
     >
-        <Options
-            {folder}
-            range={flow.range}
-            presets={flow.presets}
-            roll={flow.roll?.roll === "done" ? flow.roll : null}
-        />
+        {#if settings}
+            <Settings
+                {folder}
+                roll={flow.roll?.roll === "done" ? flow.roll : null}
+                advanced={flow.advanced}
+                onback={back}
+            />
+        {:else}
+            <Options
+                {folder}
+                range={flow.range}
+                presets={flow.presets}
+                roll={flow.roll?.roll === "done" ? flow.roll : null}
+                onsettings={() => (settings = true)}
+            />
+        {/if}
     </div>
 {/if}

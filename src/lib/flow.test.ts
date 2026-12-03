@@ -6,7 +6,9 @@ import { describe, test } from "node:test"
 import {
     EVERYTHING,
     QUIET,
+    hiddenPlace,
     named,
+    newer,
     prints,
     screen,
     when,
@@ -69,6 +71,7 @@ const read = (fresh: number, bytes?: number, undated = false): Roll => ({
     new: batch(fresh, bytes),
     undated,
     counts: kinds(fresh),
+    hidden: 0,
 })
 const reading = (failed: string | null = null): Roll => ({
     roll: "reading",
@@ -85,7 +88,9 @@ const known: Extract<Flow["folder"], { folder: "known" }> = {
     free: 500e9,
     network: false,
     layout: "{name}",
+    example: "IMG_0001.HEIC",
     takes: EVERYTHING,
+    hidden: "include",
 }
 
 const flow = (changes: Partial<Flow> = {}): Flow => ({
@@ -538,6 +543,48 @@ describe("which screen wins", () => {
         assert.match(shown.warning?.text ?? "", /dates from Photos/)
     })
 
+    // Which photos are hidden is only in Photos' record: a folder that does
+    // anything else than take them with the rest takes nothing without it.
+    test("with hidden photos kept apart, an unread record refuses the import", () => {
+        for (const hidden of ["skip", "folder", "inside"] as const) {
+            const shown = screen(
+                flow({
+                    roll: read(3, undefined, true),
+                    folder: { ...known, hidden, free: 0 },
+                }),
+            )
+            assert.ok(shown.screen === "ready")
+            // Said before the full disk: there is no import to stop.
+            assert.equal(shown.warning?.tone, "stop", hidden)
+            assert.match(shown.warning?.text ?? "", /which photos are hidden/)
+        }
+    })
+
+    test("hidden photos taken with the rest: an unread record is only a note", () => {
+        const shown = screen(flow({ roll: read(3, undefined, true) }))
+        assert.ok(shown.screen === "ready")
+        assert.equal(shown.warning?.tone, "note")
+    })
+
+    test("a report does not offer to continue an import that would be refused", () => {
+        const shown = screen(
+            flow({
+                run: finished({ end: "stopped" }),
+                roll: read(3, undefined, true),
+                folder: { ...known, hidden: "skip" },
+            }),
+        )
+        assert.ok(shown.screen === "done")
+        assert.equal(shown.next, "rescan")
+        assert.match(shown.after, /which photos are hidden/)
+
+        const usual = screen(
+            flow({ run: finished({ end: "stopped" }), roll: read(3) }),
+        )
+        assert.ok(usual.screen === "done")
+        assert.equal(usual.next, "continue")
+    })
+
     test("nothing new and never imported: no last import is named", () => {
         const shown = screen(flow({ roll: read(0) }))
         assert.ok(shown.screen === "current")
@@ -553,6 +600,43 @@ describe("which screen wins", () => {
         )
         assert.ok(shown.screen === "setup")
         assert.equal(shown.said.title, "Tap Trust on the iPhone")
+    })
+})
+
+describe("where a hidden photo goes", () => {
+    test("as Rust places it (Hidden::places)", () => {
+        const month = "2026/09/IMG_0001.HEIC"
+        assert.equal(hiddenPlace("include", month), month)
+        assert.equal(hiddenPlace("skip", month), month)
+        assert.equal(hiddenPlace("folder", month), `Hidden/${month}`)
+        assert.equal(
+            hiddenPlace("inside", month),
+            "2026/09/Hidden/IMG_0001.HEIC",
+        )
+
+        // A naming that makes no folders has one place to put them.
+        const flat = "2026-09-02_15-04-11_IMG_0001.HEIC"
+        assert.equal(hiddenPlace("folder", flat), `Hidden/${flat}`)
+        assert.equal(hiddenPlace("inside", flat), `Hidden/${flat}`)
+    })
+})
+
+describe("which version is newer", () => {
+    test("numbers are compared as numbers, part by part", () => {
+        assert.ok(newer("0.3.0", "0.2.0"))
+        assert.ok(newer("0.10.0", "0.9.2"))
+        assert.ok(newer("1.0", "0.9.9"))
+        assert.ok(newer("0.2.1", "0.2"))
+        assert.ok(!newer("0.2.0", "0.2.0"))
+        assert.ok(!newer("0.2", "0.2.0"))
+        assert.ok(!newer("0.1.9", "0.2.0"))
+    })
+
+    test("what is not a version is not newer", () => {
+        assert.ok(!newer("", "0.2.0"))
+        assert.ok(!newer("latest", "0.2.0"))
+        // A pre-release of the same numbers is not past them.
+        assert.ok(!newer("0.2.0-beta", "0.2.0"))
     })
 })
 

@@ -2,6 +2,7 @@
     import { tick } from "svelte"
     import { invoke } from "@tauri-apps/api/core"
     import ChevronDown from "@lucide/svelte/icons/chevron-down"
+    import ChevronRight from "@lucide/svelte/icons/chevron-right"
     import Lock from "@lucide/svelte/icons/lock"
     import Menu from "$lib/components/Menu.svelte"
     import { ICONS } from "$lib/icons"
@@ -23,12 +24,14 @@
     // What the popover under Options holds: which dates this run takes, and
     // the two answers the folder keeps in its rollport-library.db — what it takes in and
     // what it names files. Three rows, each a menu, but the file names once
-    // files here carry them; every choice applies as it is made.
+    // files here carry them; every choice applies as it is made. A fourth row
+    // leads to the Settings: what is decided once and left alone.
     let {
         folder,
         range,
         presets,
         roll,
+        onsettings,
     }: {
         folder: Extract<Folder, { folder: "known" }>
         range: Range
@@ -36,6 +39,8 @@
         /// The iPhone's camera roll once it is read: how many new files each
         /// date range and each kind would bring.
         roll: Extract<Roll, { roll: "done" }> | null
+        /// Open the Settings in place of these.
+        onsettings: () => void
     } = $props()
 
     const onrange = (range: Range) => tell("set_range", { range })
@@ -379,4 +384,17 @@
             {/if}
         </div>
     {/if}
+
+    <!-- Not an answer but a way on: an arrow where the others show theirs. -->
+    <button type="button" data-settings onclick={onsettings} class={trigger}>
+        <span class="shrink-0 text-muted">Settings</span>
+        <span class="ml-auto flex min-w-0 items-center gap-2 font-medium">
+            <span class="truncate">Hidden photos, updates</span>
+            <ChevronRight
+                size={12}
+                class="shrink-0 text-muted"
+                aria-hidden="true"
+            />
+        </span>
+    </button>
 </div>

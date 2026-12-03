@@ -53,7 +53,9 @@ const known: Folder = {
     free: 500e9,
     network: false,
     layout: "{taken:%Y}/{taken:%m}/{name}",
+    example: "2026/09/IMG_0001.HEIC",
     takes: EVERYTHING,
+    hidden: "include",
 }
 const folder = (changes: Partial<Extract<Folder, { folder: "known" }>>) =>
     ({ ...known, ...changes }) as Folder
@@ -125,6 +127,7 @@ const done = (
         screenshots: 12,
         screenRecordings: 1,
     },
+    hidden: Math.floor(fresh / 26),
 })
 
 const base: Flow = {
@@ -140,6 +143,7 @@ const base: Flow = {
         { range: { range: "last", days: 30 }, items: 75 },
         { range: { range: "last", days: 365 }, items: 224 },
     ],
+    advanced: false,
 }
 const finished = (
     end: Report,
@@ -170,6 +174,9 @@ type State = {
     act?: (page: Page) => Promise<unknown>
     /// What set_layout answers, when it refuses.
     refuse?: string
+    /// What GitHub answers Check for updates: a release's tag, 404 with
+    /// no release, or no answer at all.
+    release?: string | 404 | null
     /// The browser's user agent, for a screen another system words its own way.
     agent?: string
 }
@@ -190,6 +197,17 @@ const options = (page: Page) =>
 
 const menu = (page: Page, name: string) =>
     page.getByRole("combobox", { name }).click()
+
+async function settings(page: Page) {
+    await options(page)
+    await page.getByRole("button", { name: "Settings" }).click()
+}
+
+async function checkForUpdates(page: Page, said: RegExp) {
+    await settings(page)
+    await page.getByRole("button", { name: "Check for updates" }).click()
+    await page.getByText(said).waitFor()
+}
 
 async function choose(page: Page, name: string, item: string) {
     await menu(page, name)
@@ -783,6 +801,168 @@ const STATES: State[] = [
             },
         },
     ),
+    // The Settings, behind the Options.
+    state("settings", "The Settings", {}, { act: settings }),
+    state(
+        "settings-hidden-menu",
+        "What becomes of hidden photos, with year and month folders",
+        {},
+        {
+            act: async (page) => {
+                await settings(page)
+                await menu(page, "Hidden photos, saved with this folder")
+            },
+        },
+    ),
+    state(
+        "settings-hidden-menu-flat",
+        "A naming that makes no folders has one Hidden folder to offer",
+        {
+            folder: folder({
+                layout: "{taken:%Y-%m-%d_%H-%M-%S}_{name}",
+                example: "2026-09-02_15-04-11_IMG_0001.HEIC",
+                hidden: "inside",
+            }),
+        },
+        {
+            act: async (page) => {
+                await settings(page)
+                await menu(page, "Hidden photos, saved with this folder")
+            },
+        },
+    ),
+    state(
+        "settings-hidden-inside",
+        "Hidden photos go to a Hidden folder in each month",
+        { folder: folder({ hidden: "inside" }) },
+        { act: settings },
+    ),
+    state(
+        "settings-hidden-unread",
+        "Photos' record could not be read: nobody knows which are hidden",
+        {
+            roll: { ...done(4210, 312), undated: true },
+            folder: folder({ hidden: "skip" }),
+        },
+        { act: settings },
+    ),
+    state(
+        "settings-info",
+        "An (i) says what its setting does",
+        {},
+        {
+            act: async (page) => {
+                await settings(page)
+                await page
+                    .getByRole("button", { name: "About hidden photos" })
+                    .hover()
+                await page.getByRole("tooltip").waitFor()
+            },
+        },
+    ),
+    state(
+        "settings-info-updates",
+        "The (i) of the updates, opened with the keyboard",
+        {},
+        {
+            act: async (page) => {
+                await settings(page)
+                await page
+                    .getByRole("button", { name: "About updates" })
+                    .focus()
+                await page.keyboard.press("Enter")
+                await page.getByRole("tooltip").waitFor()
+            },
+        },
+    ),
+    state(
+        "settings-update-newest",
+        "Check for updates: this is the newest",
+        {},
+        {
+            release: "v0.1.0",
+            act: (page) => checkForUpdates(page, /is the newest version/),
+        },
+    ),
+    state(
+        "settings-update-newer",
+        "Check for updates: a newer version is out",
+        {},
+        {
+            release: "v0.3.0",
+            act: (page) => checkForUpdates(page, /Version 0\.3\.0 is out/),
+        },
+    ),
+    state(
+        "settings-update-none",
+        "Check for updates: nothing published yet",
+        {},
+        {
+            release: 404,
+            act: (page) =>
+                checkForUpdates(page, /No version has been published/),
+        },
+    ),
+    state(
+        "settings-update-failed",
+        "Check for updates: no answer",
+        {},
+        {
+            release: null,
+            act: (page) => checkForUpdates(page, /Could not check/),
+        },
+    ),
+    state(
+        "settings-advanced",
+        "Advanced settings are shown: a second tab",
+        { advanced: true },
+        { act: settings },
+    ),
+    state(
+        "settings-advanced-tab",
+        "The Advanced tab: the command line",
+        { advanced: true },
+        {
+            act: async (page) => {
+                await settings(page)
+                await page.getByRole("tab", { name: "Advanced" }).click()
+            },
+        },
+    ),
+    state(
+        "settings-advanced-info",
+        "The (i) of the command line",
+        { advanced: true },
+        {
+            act: async (page) => {
+                await settings(page)
+                await page.getByRole("tab", { name: "Advanced" }).click()
+                await page
+                    .getByRole("button", { name: "About the command line" })
+                    .hover()
+                await page.getByRole("tooltip").waitFor()
+            },
+        },
+    ),
+    state(
+        "ready-hidden-unread",
+        "Hidden photos are kept apart and nobody knows which they are: no import",
+        {
+            roll: { ...done(4210, 312), undated: true },
+            folder: folder({ hidden: "folder" }),
+        },
+    ),
+    state(
+        "report-hidden-unread",
+        "Stopped, and what is left cannot be told from hidden photos",
+        {
+            ...finished(report({ end: "stopped", imported: 140 }), {
+                ...done(4210, 172),
+                undated: true,
+            }),
+            folder: folder({ hidden: "skip" }),
+        },
+    ),
     state(
         "drop-folder",
         "A folder dragged over the window",
@@ -862,6 +1042,12 @@ function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
             if (command === "flow") return flow
             if (command === "plugin:app|version") return "0.1.0"
             if (command === "set_layout" && refuse) throw refuse
+            if (command === "about")
+                return {
+                    commandLine:
+                        "/Applications/Rollport.app/Contents/MacOS/rollport import",
+                    newest: "http://github.local/releases/latest",
+                }
             return null
         },
     }
@@ -930,6 +1116,20 @@ for (const s of states) {
                 ? route.fulfill({ path: photos + name })
                 : route.fulfill({ status: 404 })
         })
+        await context.route("http://github.local/**", (route) =>
+            s.release === undefined || s.release === null
+                ? route.abort()
+                : s.release === 404
+                  ? route.fulfill({
+                        status: 404,
+                        json: {},
+                        headers: { "access-control-allow-origin": "*" },
+                    })
+                  : route.fulfill({
+                        json: { tag_name: s.release },
+                        headers: { "access-control-allow-origin": "*" },
+                    }),
+        )
         await context.route("http://app.local/**", (route) => {
             const path = new URL(route.request().url()).pathname
             return route.fulfill({

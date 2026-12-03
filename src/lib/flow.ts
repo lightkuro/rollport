@@ -46,6 +46,9 @@ export type Roll =
           /// New files of each kind in the range, whatever the folder takes.
           /// Edits are counted with their photo.
           counts: Counts
+          /// How many of the new photos and videos are in the iPhone's Hidden
+          /// album, whatever the folder does with them.
+          hidden: number
       }
 
 /// What could not be copied. One bad file does not end a run.
@@ -107,8 +110,12 @@ export type Folder =
           free: number
           network: boolean
           layout: string
+          /// IMG_0001.HEIC as the layout names it: where a file goes.
+          example: string
           /// What it takes in: one answer for each kind.
           takes: Takes
+          /// What becomes of photos in the Hidden album here.
+          hidden: Hidden
       }
 
 /// Files to import, and what they are.
@@ -139,6 +146,26 @@ export type Range =
     | { range: "last"; days: number }
     | { range: "between"; from: string; to: string }
 
+/// What becomes of the photos in the iPhone's Hidden album, as Rust names it
+/// (Hidden::name): imported like any other, left on the iPhone, in one Hidden
+/// folder, or in a Hidden folder inside each folder the naming makes.
+export type Hidden = "include" | "skip" | "folder" | "inside"
+
+/// The folder hidden photos go in (HIDDEN in state.rs).
+export const HIDDEN_FOLDER = "Hidden"
+
+/// Where a hidden photo goes for each answer, from where the naming puts
+/// any photo (Hidden::places in state.rs).
+export function hiddenPlace(hidden: Hidden, example: string) {
+    const cut = example.lastIndexOf("/")
+
+    if (hidden === "folder" || (hidden === "inside" && cut < 0))
+        return `${HIDDEN_FOLDER}/${example}`
+    if (hidden === "inside")
+        return `${example.slice(0, cut)}/${HIDDEN_FOLDER}${example.slice(cut)}`
+    return example
+}
+
 /// Each kind of file, as Rust names it (Kind::name) and the window says it, in
 /// the order Options lists them.
 export const KINDS = [
@@ -167,6 +194,8 @@ export type Flow = {
     /// The date ranges Options offers, in its order, each with the new
     /// photos and videos the folder takes in it once the roll is read.
     presets: { range: Range; items: number | null }[]
+    /// The Settings show their Advanced tab.
+    advanced: boolean
 }
 
 /// Nothing plugged in and nothing chosen: what the window shows before Rust
@@ -178,6 +207,7 @@ export const QUIET: Flow = {
     run: null,
     range: { range: "everything" },
     presets: [],
+    advanced: false,
 }
 
 /// One thing the window is waiting for, said once: a drawing of what it is
@@ -219,7 +249,9 @@ export type Screen =
           details: string
           /// Worth saying before Import, but not worth refusing over. Short:
           /// the run will stop when the disk is too full; a note is advice.
-          warning: { tone: "short" | "note"; text: string } | null
+          /// But "stop" is a refusal: Rust would not start this import, so
+          /// the button looks at the camera roll again instead.
+          warning: { tone: "short" | "note" | "stop"; text: string } | null
       }
     | {
           screen: "importing"
@@ -388,6 +420,22 @@ export function span(from: string, to: string) {
     }
 
     return new Intl.DateTimeFormat(undefined, shape).formatRange(start, end)
+}
+
+/// Whether one version is past another: "0.10.0" is newer than "0.9.2".
+/// Numbers and dots are compared; anything after them, such as "-beta", is
+/// not a newer version of the same numbers.
+export function newer(candidate: string, current: string) {
+    const parts = (version: string) =>
+        (/^\d+(\.\d+)*/.exec(version)?.[0] ?? "").split(".").map(Number)
+    const [a, b] = [parts(candidate), parts(current)]
+
+    for (let at = 0; at < Math.max(a.length, b.length); at++) {
+        const [left, right] = [a[at] ?? 0, b[at] ?? 0]
+        if (left !== right) return left > right
+    }
+
+    return false
 }
 
 export function count(n: number) {
@@ -593,7 +641,7 @@ export function screen(flow: Flow): Screen {
     // What the last run did outranks what the cable is doing now: pulling the
     // cable is the first thing anybody does once a copy finishes.
     if (run?.run === "finished")
-        return report(run, flow.source, roll, folder.free)
+        return report(run, flow.source, roll, folder.free, blind(roll, folder))
 
     if (need) return { screen: "prompt", said: need }
 
@@ -638,30 +686,46 @@ export function screen(flow: Flow): Screen {
 
     // "312 / 4.1 GB to import": what the button will do, in its own word,
     // and what it weighs. A full disk is said first: it will stop the run.
+    // Before that, an import Rust would refuse.
     return {
         screen: "ready",
         items: roll.new.items,
         bytes: roll.new.bytes,
         details: breakdown(roll.new),
-        warning:
-            roll.new.bytes > folder.free
+        warning: blind(roll, folder)
+            ? { tone: "stop", text: BLIND }
+            : roll.new.bytes > folder.free
+              ? {
+                    tone: "short",
+                    text: `Free up ${size(roll.new.bytes - folder.free)}, or choose fewer dates or media types in Options.`,
+                }
+              : roll.undated
                 ? {
-                      tone: "short",
-                      text: `Free up ${size(roll.new.bytes - folder.free)}, or choose fewer dates or media types in Options.`,
+                      tone: "note",
+                      text: "Rollport could not read the dates from Photos. Files will be dated by when they were saved on the iPhone.",
                   }
-                : roll.undated
+                : folder.network
                   ? {
                         tone: "note",
-                        text: "Rollport could not read the dates from Photos. Files will be dated by when they were saved on the iPhone.",
+                        text: "On a network drive, a dropped connection stops the import. You can go on later.",
                     }
-                  : folder.network
-                    ? {
-                          tone: "note",
-                          text: "On a network drive, a dropped connection stops the import. You can go on later.",
-                      }
-                    : null,
+                  : null,
     }
 }
+
+/// Which photos are hidden is only in Photos' record. A folder that keeps
+/// them apart, or leaves them on the iPhone, takes nothing while that record
+/// could not be read (State::start_import): every hidden photo would land
+/// among the rest.
+function blind(
+    roll: Roll | null,
+    folder: Extract<Folder, { folder: "known" }>,
+) {
+    return roll?.roll === "done" && roll.undated && folder.hidden !== "include"
+}
+
+const BLIND =
+    "Rollport cannot tell which photos are hidden. Check again, or change that in Settings."
 
 /// No folder to import into yet, or one that will not open.
 function folderStep(
@@ -712,6 +776,8 @@ function report(
     source: Source,
     roll: Roll | null,
     free: number,
+    /// Rust would refuse to go on: it cannot tell which photos are hidden.
+    blind: boolean,
 ): Extract<Screen, { screen: "done" }> {
     const { imported, trouble, bytes, seconds } = run
     const left = roll?.roll === "done" ? roll.new.items : null
@@ -745,10 +811,15 @@ function report(
                       : "Looking through the camera roll…",
           }
         : ready && left
-          ? {
-                next: "continue",
-                after: goOn,
-            }
+          ? blind
+              ? {
+                    next: "rescan",
+                    after: "Rollport could not read which photos are hidden.",
+                }
+              : {
+                    next: "continue",
+                    after: goOn,
+                }
           : ready
             ? {
                   next: "rescan",

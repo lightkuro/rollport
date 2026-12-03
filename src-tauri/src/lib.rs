@@ -522,6 +522,17 @@ async fn reveal_destination(app: AppHandle) {
 /// Where the help pages are on the site.
 const HELP: &str = "https://artificiadrian.github.io/rollport/help";
 
+/// Where this build's releases are: the page a newer version is downloaded
+/// from, and the address that says which version is the newest (NEWEST).
+/// Both name the repository the builds come from.
+const RELEASES: &str = "https://github.com/lightkuro/rollport/releases/latest";
+
+/// What the Settings ask when somebody presses Check for updates, and at no
+/// other time: Rollport never goes online by itself. The answer is public and
+/// the question carries nothing but the address. Also in tauri.conf.json,
+/// as the one address the window may reach.
+const NEWEST: &str = "https://api.github.com/repos/lightkuro/rollport/releases/latest";
+
 #[derive(serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum Page {
@@ -532,6 +543,8 @@ enum Page {
     /// Troubleshooting, opened at "Linux does not find the iPhone".
     #[serde(rename = "linux-usbmuxd")]
     LinuxUsbmuxd,
+    /// The newest release, to download it.
+    Releases,
 }
 
 /// Open a help page, or the Store page of Apple Devices, in the browser. A help
@@ -547,7 +560,55 @@ fn show_help(app: AppHandle, page: Page) {
         Page::LinuxUsbmuxd => {
             format!("{HELP}/troubleshooting?version={version}#linux-usbmuxd").into()
         }
+        Page::Releases => RELEASES.into(),
     })
+}
+
+/// What the Settings show that neither a folder nor a phone decides.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct About {
+    /// The command that imports without the window, as a terminal here
+    /// takes it.
+    command_line: String,
+    /// The address that answers with the newest release.
+    newest: &'static str,
+}
+
+#[tauri::command]
+fn about() -> About {
+    About {
+        command_line: format!("{} import", quoted(&program())),
+        newest: NEWEST,
+    }
+}
+
+/// The program a terminal starts to run Rollport. An AppImage runs from a
+/// mount that is gone once it quits; APPIMAGE names the file itself.
+fn program() -> String {
+    std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .map(|program| program.display().to_string())
+        .unwrap_or_else(|| "rollport".into())
+}
+
+/// A path as one word of a command line: in double quotes on Windows, where
+/// a path cannot hold one; in single quotes elsewhere, where one inside is
+/// closed, escaped and opened again. Plain paths are left as they are.
+fn quoted(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/\\:._-".contains(c));
+
+    if plain {
+        path.to_string()
+    } else if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
 }
 
 /// Hand a folder or a web address to the system, which opens it in the file
@@ -907,6 +968,7 @@ pub fn run() {
             rescan,
             reveal_destination,
             show_help,
+            about,
             zoom
         ])
         .run(tauri::generate_context!())
@@ -915,6 +977,24 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    /// The command the Settings show has to be one a terminal takes as it is.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_path_is_one_word_of_a_command() {
+        use super::quoted;
+
+        assert_eq!(quoted("/usr/bin/rollport"), "/usr/bin/rollport");
+        assert_eq!(
+            quoted("/Applications/My Apps/Rollport.app/Contents/MacOS/rollport"),
+            "'/Applications/My Apps/Rollport.app/Contents/MacOS/rollport'"
+        );
+        assert_eq!(
+            quoted("/home/o'neil/Rollport.AppImage"),
+            "'/home/o'\\''neil/Rollport.AppImage'"
+        );
+        assert_eq!(quoted("/tmp/$HOME"), "'/tmp/$HOME'");
+    }
+
     #[test]
     fn a_panic_in_a_guarded_task_is_its_failure() {
         let failed = tauri::async_runtime::block_on(super::guarded::<()>(super::spawn(async {

@@ -8,6 +8,7 @@ import type {
     Batch,
     Counts,
     Flow,
+    Hidden,
     Print,
     Range,
     Run,
@@ -199,7 +200,9 @@ function demo() {
             network: false,
             // The default naming, as the help says a new folder starts with.
             layout: "{taken:%Y-%m-%d_%H-%M-%S}_{name}",
+            example: "2026-09-02_15-04-11_IMG_0001.HEIC",
             takes: EVERYTHING,
+            hidden: "include",
         },
         roll: {
             roll: "done",
@@ -207,10 +210,12 @@ function demo() {
             new: wanted({ range: "everything" }, EVERYTHING),
             undated: false,
             counts: kinds(PHOTOS, VIDEOS),
+            hidden: 0,
         },
         run: null,
         range: { range: "everything" },
         presets: presets(EVERYTHING),
+        advanced: false,
     }
 
     // The stills that start somewhere other than ready.
@@ -280,6 +285,7 @@ function demo() {
                 new: left(batch, imported),
                 undated: false,
                 counts: kinds(PHOTOS, VIDEOS),
+                hidden: 0,
             },
             presets: presets(
                 flow.folder.folder === "known" ? flow.folder.takes : EVERYTHING,
@@ -378,7 +384,12 @@ function demo() {
 
     function rescan() {
         play(COUNT_MS, 80, counting, () => {
-            flow = { ...ready, range: flow.range, folder: withSettings(ready) }
+            flow = {
+                ...ready,
+                range: flow.range,
+                folder: withSettings(ready),
+                advanced: flow.advanced,
+            }
             publish({
                 ...flow,
                 roll: {
@@ -387,6 +398,7 @@ function demo() {
                     new: current(),
                     undated: false,
                     counts: kinds(PHOTOS, VIDEOS),
+                    hidden: 0,
                 },
                 presets: presets(
                     flow.folder.folder === "known"
@@ -405,6 +417,7 @@ function demo() {
             ...base.folder,
             takes: flow.folder.takes,
             layout: flow.folder.layout,
+            hidden: flow.folder.hidden,
         }
     }
 
@@ -486,6 +499,23 @@ function demo() {
                 }
                 recount()
             },
+            // The demo's camera roll has no hidden photos: the answer is kept
+            // and changes nothing that is counted.
+            set_hidden: (args) => {
+                if (flow.folder.folder !== "known") return
+                publish({
+                    ...flow,
+                    folder: {
+                        ...flow.folder,
+                        hidden: args["hidden"] as Hidden,
+                    },
+                })
+            },
+            set_advanced: (args) =>
+                publish({ ...flow, advanced: args["advanced"] === true }),
+            // As About in lib.rs. The page asks nobody for updates: with no
+            // address, the Settings' button stays off.
+            about: () => ({ commandLine: "rollport import", newest: "" }),
             // The page cannot open a folder picker, Finder, or a second
             // iPhone: choosing a folder takes the suggested one, as its
             // button does, and the rest does nothing.
