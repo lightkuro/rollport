@@ -1497,6 +1497,15 @@ impl State {
             .filter(|roll| matches!(roll, Roll::Reading { ticket: t, .. } if *t == ticket))
     }
 
+    /// The ticket of the reading that is waited for, for a test to land it.
+    #[cfg(test)]
+    pub fn reading_ticket(&self) -> Option<u64> {
+        match self.phone.as_ref()?.roll.as_ref()? {
+            Roll::Reading { ticket, .. } => Some(*ticket),
+            Roll::Done { .. } => None,
+        }
+    }
+
     fn listed(&self, udid: &str) -> Option<&Device> {
         match &self.devices {
             Devices::Listed(devices) => devices.iter().find(|device| device.udid() == udid),

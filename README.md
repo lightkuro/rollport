@@ -34,12 +34,14 @@
 - Sorted by date: dated file names, year and month folders, or a pattern of your own
 - Choose a date range, and which kinds to import: photos, Live Photos and their videos, videos, screenshots, screen recordings
 - Photos edited on the iPhone come with their edit beside the original
+- Photos in the Hidden album: imported like any other, left on the iPhone, or put in a `Hidden` folder, as you choose in Settings
 - Stop at any time and continue later; unplugging during an import loses nothing
 - Remembers each iPhone's folder; drop a folder on the window to switch
 - Keyboard: <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> imports, <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>.</kbd> stops,
   <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>+</kbd>/<kbd>−</kbd>/<kbd>0</kbd> zooms, <kbd>⌘</kbd><kbd>?</kbd> or <kbd>F1</kbd> opens help
+- Import without the window, from a script or a scheduled task: `rollport import`
 - Windows, macOS and Linux
-- Free and open source, no account, works offline
+- Free and open source, no account, works offline: it only goes online when you press Check for updates
 
 See the [help](https://artificiadrian.github.io/rollport/help) for everything
 Rollport does.
@@ -82,6 +84,42 @@ has every step for each system.
 Rollport imports what is on the iPhone. With Optimize iPhone Storage on, many
 originals are only in iCloud;
 [download them to the iPhone first](https://artificiadrian.github.io/rollport/help/troubleshooting#icloud).
+
+## Settings
+
+Open Options, then Settings. Each setting has an (i) that says what it does.
+
+- **Hidden photos**: what happens to the photos and videos in the iPhone's
+  Hidden album. Import like any other (what Rollport has always done, and the
+  default), leave on the iPhone, into a `Hidden` folder
+  (`Hidden/2026/09/IMG_0001.HEIC`), or, with file names that make folders, into
+  a `Hidden` folder in each of them (`2026/09/Hidden/IMG_0001.HEIC`). The
+  choice is for imports from then on, is saved with the folder, and is what a
+  new folder starts with. With any choice but the first, Rollport shows no
+  hidden photo in its window, and imports nothing while it cannot read which
+  photos are hidden.
+- **Updates**: Check for updates asks GitHub for this repository's newest
+  release when you press it, and at no other time.
+- **Show advanced settings**: adds an Advanced tab with the command below.
+
+## Command line
+
+```sh
+rollport import                      # what is new, into the iPhone's folder
+rollport import --to /mnt/photos     # into this folder, for this run
+rollport import --wait 300           # wait up to 5 minutes for the iPhone
+rollport --help
+```
+
+The Advanced tab of the Settings shows the command with the path it has on
+your computer. It waits for an iPhone that is plugged in, unlocked and trusted,
+imports what is new with the folder's own settings, and ends with 0 when
+everything was imported, 1 when something was not, and 2 when it could not
+start. It opens no window and changes nothing the window remembers.
+
+On Windows a terminal does not wait for it (`start /wait` does). On Linux it
+needs a desktop session, as the window does: in a scheduled task, set `DISPLAY`
+or use `xvfb-run`.
 
 ## Environment variables
 

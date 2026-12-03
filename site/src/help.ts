@@ -30,6 +30,8 @@ export const help = [
             { id: "copying", title: "During an import" },
             { id: "again", title: "After an import, and the next one" },
             { id: "folders", title: "Folders and iPhones" },
+            { id: "settings", title: "Settings, and hidden photos" },
+            { id: "command-line", title: "Import from the command line" },
             { id: "keys", title: "Keyboard shortcuts" },
             { id: "remembered", title: "What Rollport remembers" },
         ],

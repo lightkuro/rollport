@@ -1,4 +1,5 @@
 ---
+import Command from "../../components/Command.astro"
 import HelpSection from "../../components/HelpSection.astro"
 import Kbd from "../../components/Kbd.astro"
 import Keys from "../../components/Keys.astro"
@@ -243,6 +244,103 @@ const shortcuts = [
         </p>
     </HelpSection>
 
+    <HelpSection id="settings">
+        <p>
+            Open <b>Options</b>, then <b>Settings</b>. Each setting has an{" "}
+            <b>i</b> beside it: point at it, or press it, to read what the
+            setting does.
+        </p>
+        <ul>
+            <li>
+                <b>Hidden photos</b>: what happens to the photos and videos in
+                the <b>Hidden</b> album of the iPhone's Photos app.
+                <ul>
+                    <li>
+                        <b>Import like any other</b>: with the rest. This is
+                        what Rollport has always done, and what it does until
+                        you choose something else.
+                    </li>
+                    <li>
+                        <b>Leave on the iPhone</b>: hidden photos are not
+                        imported.
+                    </li>
+                    <li>
+                        <b>Into a Hidden folder</b>: they go into a folder named{" "}
+                        <code>Hidden</code> in your folder, named and sorted
+                        inside it like every other photo, such as{" "}
+                        <code>Hidden/2026/09/IMG_0001.HEIC</code>.
+                    </li>
+                    <li>
+                        <b>Into a Hidden folder in each month</b>: with file
+                        names that make folders, such as year and month folders,
+                        they go into a <code>Hidden</code> folder inside each of
+                        those, such as <code>2026/09/Hidden/IMG_0001.HEIC</code>
+                        .
+                    </li>
+                </ul>
+                A Live Photo's video and an edit go with their photo. The choice
+                is for imports from then on: a photo already in the folder stays
+                where it is, also when you hide it on the iPhone afterwards. It
+                is saved with the folder, and a new folder starts with the same
+                choice. With any choice but <b>Import like any other</b>,
+                Rollport shows no hidden photo in its window, and imports
+                nothing while it cannot read which photos are hidden: press{" "}
+                <b>Check again</b>.
+            </li>
+            <li>
+                <b>Updates</b>: <b>Check for updates</b> asks GitHub which
+                version is the newest. Rollport only does this when you press
+                the button; it never goes online by itself. A newer version is
+                yours to download and install.
+            </li>
+            <li>
+                <b>Show advanced settings</b>: adds an <b>Advanced</b> tab, for
+                the command line.
+            </li>
+        </ul>
+    </HelpSection>
+
+    <HelpSection id="command-line">
+        <p>
+            Rollport can import without opening its window, for a script or a
+            scheduled task. Tick <b>Show advanced settings</b> in the Settings:
+            the <b>Advanced</b> tab shows the command for your computer, and{" "}
+            <b>Copy</b> copies it. It ends in:
+        </p>
+        <Command>rollport import</Command>
+        <p>
+            The command waits for an iPhone that is plugged in, unlocked and
+            trusted, imports what is new into the folder that iPhone last
+            imported into, says what it did, and ends. It uses the folder's own
+            settings: its file names, its media types, and what it does with
+            hidden photos.
+        </p>
+        <ul>
+            <li>
+                <code>--to</code> and a folder imports into that folder instead,
+                for this run. The folder has to be there. An iPhone that has
+                never imported needs it, or a folder chosen in the window once.
+            </li>
+            <li>
+                <code>--wait</code> and a number of seconds is how long it waits
+                for the iPhone: 60 if you do not say.
+            </li>
+            <li>
+                <code>--help</code> lists everything it takes.
+            </li>
+        </ul>
+        <p>
+            It ends with 0 when everything new was imported, 1 when something
+            was not, and 2 when it could not start: no iPhone, or no folder.
+            What it says also goes to Rollport's log.
+        </p>
+        <p>
+            On Windows, a terminal does not wait for the command and shows its
+            next prompt at once; a script waits with <code>start /wait</code>.
+            On Linux, the command needs a desktop session, as the window does.
+        </p>
+    </HelpSection>
+
     <HelpSection id="keys">
         <div class="overflow-x-auto">
             <table class="w-full text-left">
@@ -293,13 +391,16 @@ const shortcuts = [
     <HelpSection id="remembered">
         <p>
             Rollport remembers the folder you used last, so it opens there next
-            time. It also remembers which folder each iPhone imports into, and
-            how large you made the window. It does not keep your iPhone's name.
+            time. It also remembers which folder each iPhone imports into, how
+            large you made the window, what you last chose for hidden photos,
+            and whether the advanced settings are shown. It does not keep your
+            iPhone's name.
         </p>
         <p>
-            Each folder records which photos it already has and how its files
-            are named. You can move the folder to another disk or computer, and
-            the next import continues from there.
+            Each folder records which photos it already has, how its files are
+            named, which media types it takes, and what it does with hidden
+            photos. You can move the folder to another disk or computer, and the
+            next import continues from there.
         </p>
         <p>
             This record is the file <code>rollport-library.db</code> in the

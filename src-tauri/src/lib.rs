@@ -1,3 +1,4 @@
+mod cli;
 mod library;
 mod phone;
 mod state;
@@ -6,7 +7,10 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tauri::{
@@ -17,7 +21,7 @@ use tauri::{
 use library::{Library, read_folder};
 use phone::{copy_all, walk, watch};
 use state::{
-    End, Flow, Folder, FolderFacts, Hidden, Import, Next, Range, Reading, Report, Roll, State,
+    End, Flow, Folder, FolderFacts, Hidden, Import, Next, Range, Reading, Report, Roll, Run, State,
     Takes,
 };
 
@@ -52,6 +56,11 @@ struct Remembered {
     advanced: bool,
 }
 
+/// This run is an import from the command line (cli.rs), with no window.
+/// It remembers nothing: a folder given for one run is not the folder the
+/// window opens next. And it shows nothing, so no thumbnail is fetched.
+static COMMAND_LINE: AtomicBool = AtomicBool::new(false);
+
 impl Remembered {
     fn file(app: &AppHandle) -> Option<PathBuf> {
         Some(app.path().app_config_dir().ok()?.join("settings.json"))
@@ -73,6 +82,10 @@ impl Remembered {
     /// Change what is remembered. One change at a time, each read fresh: a
     /// zoom and a folder chosen at the same moment both stay.
     fn change(app: &AppHandle, change: impl FnOnce(&mut Remembered)) {
+        if COMMAND_LINE.load(Ordering::Relaxed) {
+            return;
+        }
+
         static CHANGING: Mutex<()> = Mutex::new(());
         let _one = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -250,17 +263,22 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[tauri::command]
 async fn start_import(app: AppHandle) {
-    let Some(Import {
+    import(&app).await;
+}
+
+/// Import what is new, as the button asks, and answer what the run did once
+/// it is over: the report as it landed. None when there was nothing to
+/// start, or the state refused.
+async fn import(app: &AppHandle) -> Option<Report> {
+    let app = app.clone();
+    let Import {
         udid,
         path,
         settings,
         media,
         cancel,
         about,
-    }) = with(&app, |state| state.start_import())
-    else {
-        return;
-    };
+    } = with(&app, |state| state.start_import())?;
 
     // The phone imports into this folder from now on.
     let folders = lock(&app).folders.clone();
@@ -299,9 +317,19 @@ async fn start_import(app: AppHandle) {
     // report never shows beside the old count.
     let read = facts(&app, &path).await;
     note(&app, &format!("import finished\n{}", report.details));
-    let next = with(&app, |state| state.copied(report, &path, read));
+    // Read back under the same lock, as the state keeps it: a run whose
+    // phone left lands as unplugged.
+    let (next, landed) = with(&app, |state| {
+        let next = state.copied(report, &path, read);
+        let landed = match &state.run {
+            Some(Run::Finished(report)) => Some(report.clone()),
+            _ => None,
+        };
+        (next, landed)
+    });
 
-    follow(&app, next)
+    follow(&app, next);
+    landed
 }
 
 /// One line in the log, for whoever looks into a problem later: the window
@@ -428,7 +456,9 @@ fn serve_thumbnail(
         Some((udid, rest)) => (udid, format!("/{rest}")),
         None => ("", picture.clone()),
     };
-    let udid = phone_of(app, udid, &path);
+    // Nobody looks at a window that is never shown, and each print is a
+    // connection to the phone the copy could use.
+    let udid = phone_of(app, udid, &path).filter(|_| !COMMAND_LINE.load(Ordering::Relaxed));
 
     tauri::async_runtime::spawn(async move {
         let jpeg = match udid {
@@ -869,6 +899,26 @@ fn menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    // What the command line asks for. Anything but an import or a word of
+    // help is the window, as ever.
+    let import = match cli::asked(std::env::args_os().skip(1)) {
+        cli::Asked::Window => None,
+        cli::Asked::Say { text, code } => {
+            cli::console();
+            cli::say(text.trim_end());
+            std::process::exit(code)
+        }
+        cli::Asked::Import(options) => {
+            cli::console();
+            if let Err(why) = cli::startable() {
+                cli::say(&why);
+                std::process::exit(cli::NOT_STARTED)
+            }
+            COMMAND_LINE.store(true, Ordering::Relaxed);
+            Some(options)
+        }
+    };
+
     // NVIDIA's explicit sync on Wayland crashes WebKitGTK with Error 71; off,
     // the GPU still draws. Safe: no other thread has started yet.
     #[cfg(target_os = "linux")]
@@ -902,7 +952,7 @@ pub fn run() {
             dropped(window.app_handle(), event);
             closing(window, event)
         })
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
 
             // A panic outside a guarded task would leave no trace on Windows.
@@ -915,16 +965,24 @@ pub fn run() {
                 }
             }));
 
+            // An import from the command line is no app in the Dock, and has
+            // no menus to hold.
             #[cfg(target_os = "macos")]
-            menu(&handle)?;
+            if import.is_some() {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            } else {
+                menu(&handle)?;
+            }
 
             let remembered = Remembered::load(&handle);
 
             // Hidden until it has its size, so it does not open small and then
-            // jump.
+            // jump. From the command line it stays hidden.
             if let Some(window) = handle.get_webview_window("main") {
                 zoom_to(&handle, &window, remembered.zoom.unwrap_or(1.0));
-                window.show()?;
+                if import.is_none() {
+                    window.show()?;
+                }
             }
 
             // Pictures is asked of the app, which the state is made before.
@@ -946,6 +1004,26 @@ pub fn run() {
             // exactly as it was.
             if let Some(folder) = remembered.destination {
                 choose_folder(&handle, folder)
+            }
+
+            // The import the command line asked for, then the end: with the
+            // code that says how it went. Guarded, so a panic ends the run
+            // with words rather than leaving an app nobody can see or quit.
+            if let Some(options) = import {
+                let app = handle.clone();
+                spawn(async move {
+                    let run = guarded(spawn({
+                        let app = app.clone();
+                        async move { Ok(cli::import(app, options).await) }
+                    }))
+                    .await;
+
+                    let code = run.unwrap_or_else(|reason| {
+                        cli::say(&format!("Rollport {reason}. Nothing more was imported."));
+                        cli::PARTLY
+                    });
+                    app.exit(code)
+                });
             }
 
             // The listen stream borrows its connection and is not Send, so it
