@@ -424,6 +424,14 @@ pub struct Import {
     pub about: String,
 }
 
+/// What sorting earlier imports goes by, taken under the lock: the folder,
+/// where it keeps hidden photos, and the hidden files of the camera roll.
+pub struct Sorting {
+    pub path: PathBuf,
+    pub hidden: Hidden,
+    pub media: Vec<Media>,
+}
+
 /// A reading to start: which phone, and the ticket its answers carry.
 pub type Reading = (String, u64);
 
@@ -1167,6 +1175,41 @@ impl State {
             .facts()
             .and_then(|facts| facts.settings.hidden)
             .unwrap_or(self.hidden)
+    }
+
+    /// What there is to go by for moving hidden photos imported earlier to
+    /// where the folder keeps them now. None while a copy runs, before the
+    /// camera roll is read, and when Photos' record could not be: then
+    /// nobody knows which photos are hidden. None too in a folder that keeps
+    /// hidden photos with the rest or leaves them on the iPhone, which has
+    /// no place to move them to, and in one that has imported nothing.
+    pub fn sortable(&self) -> Option<Sorting> {
+        if self.copying() {
+            return None;
+        }
+
+        let (Some(Roll::Done { media, undated }), Folder::Known { path, facts }) = (
+            self.phone.as_ref().and_then(|phone| phone.roll.as_ref()),
+            &self.folder,
+        ) else {
+            return None;
+        };
+
+        let hidden = self.hidden();
+        if undated.is_some()
+            || !matches!(hidden, Hidden::Folder | Hidden::Inside)
+            || facts.keys.is_empty()
+        {
+            return None;
+        }
+
+        let media: Vec<Media> = media.iter().filter(|file| file.hidden).cloned().collect();
+
+        (!media.is_empty()).then(|| Sorting {
+            path: path.clone(),
+            hidden,
+            media,
+        })
     }
 
     /// Offer a picked or dropped folder, not yet taken: Use this folder takes
@@ -3241,6 +3284,90 @@ mod tests {
 
         // As before the setting: imported, with a note about the dates.
         assert!(unread(Hidden::Include).start_import().is_some());
+    }
+
+    /// Moving earlier imports to the Hidden folder goes by what the iPhone
+    /// says is hidden and by a folder that keeps those apart. Without
+    /// either, and while a copy runs, there is nothing to go by.
+    #[test]
+    fn earlier_imports_are_only_sorted_with_everything_known() {
+        let imported: HashSet<Key> = roll_with_a_hidden_photo().iter().map(key).collect();
+        let ready = |mode, keys: &HashSet<Key>| {
+            let mut state = state(vec![phone("a")]);
+            open(&mut state, folder(keys.clone()));
+            state.set_hidden(mode);
+            read(&mut state, roll_with_a_hidden_photo());
+            state
+        };
+
+        for mode in [Hidden::Folder, Hidden::Inside] {
+            let sorting = ready(mode, &imported)
+                .sortable()
+                .expect("there is something to go by");
+            assert_eq!(sorting.path, Path::new("/tmp/x"));
+            assert_eq!(sorting.hidden, mode);
+            // Only what the iPhone says is hidden is ever looked for.
+            let paths: Vec<&str> = sorting.media.iter().map(|file| &*file.path).collect();
+            assert_eq!(paths, ["/DCIM/100APPLE/IMG_0002.HEIC"]);
+        }
+
+        // Nowhere to move them to.
+        for mode in [Hidden::Include, Hidden::Skip] {
+            assert!(ready(mode, &imported).sortable().is_none(), "{mode:?}");
+        }
+
+        // A folder that has imported nothing holds nothing of ours.
+        assert!(ready(Hidden::Folder, &HashSet::new()).sortable().is_none());
+
+        // Before the camera roll is read.
+        let mut state = state(vec![phone("a")]);
+        open(&mut state, folder(imported.clone()));
+        state.set_hidden(Hidden::Folder);
+        assert!(state.sortable().is_none());
+
+        // Photos' record could not be read: nobody knows what is hidden.
+        let ticket = ticket(&state);
+        state.roll_read(
+            ticket,
+            Ok((
+                roll_with_a_hidden_photo(),
+                Some("Photos.sqlite: cannot open it".into()),
+            )),
+        );
+        assert!(state.sortable().is_none());
+
+        // No hidden photo on the iPhone at all.
+        let mut state = state_with(Hidden::Folder, &imported);
+        read(&mut state, vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]);
+        assert!(state.sortable().is_none());
+
+        // A copy is writing into the folder.
+        let mut state = state_with(Hidden::Folder, &imported);
+        read(
+            &mut state,
+            [
+                roll_with_a_hidden_photo(),
+                vec![media("/DCIM/100APPLE/IMG_0003.HEIC", 1)],
+            ]
+            .concat(),
+        );
+        assert!(state.sortable().is_some());
+        state.start_import().expect("the copy should start");
+        assert!(state.sortable().is_none());
+
+        // The iPhone left, and its camera roll with it.
+        let mut state = ready(Hidden::Folder, &imported);
+        state.devices(listed(Vec::new()));
+        assert!(state.sortable().is_none());
+    }
+
+    /// A phone, /tmp/x with these files taken, and this answer about hidden
+    /// photos; the camera roll is not read yet.
+    fn state_with(mode: Hidden, keys: &HashSet<Key>) -> State {
+        let mut state = state(vec![phone("a")]);
+        open(&mut state, folder(keys.clone()));
+        state.set_hidden(mode);
+        state
     }
 
     /// The scan shows the photo it just found. Which ones are hidden is not

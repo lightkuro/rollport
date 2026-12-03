@@ -98,6 +98,11 @@ Open Options, then Settings. Each setting has an (i) that says what it does.
   new folder starts with. With any choice but the first, Rollport shows no
   hidden photo in its window, and imports nothing while it cannot read which
   photos are hidden.
+- **Hidden photos imported earlier**: with a `Hidden` folder chosen and the
+  iPhone connected, Settings says how many hidden photos were imported before
+  and offers to move them there. It asks first. Only files Rollport imported,
+  still under the name it gave them and with the photo's size and date, are
+  moved, inside your folder; nothing is deleted or written over.
 - **Updates**: Check for updates asks GitHub for this repository's newest
   release when you press it, and at no other time.
 - **Show advanced settings**: adds an Advanced tab with the command below.

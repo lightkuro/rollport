@@ -280,12 +280,39 @@ const shortcuts = [
                 </ul>
                 A Live Photo's video and an edit go with their photo. The choice
                 is for imports from then on: a photo already in the folder stays
-                where it is, also when you hide it on the iPhone afterwards. It
-                is saved with the folder, and a new folder starts with the same
-                choice. With any choice but <b>Import like any other</b>,
-                Rollport shows no hidden photo in its window, and imports
-                nothing while it cannot read which photos are hidden: press{" "}
-                <b>Check again</b>.
+                where it is, also when you hide it on the iPhone afterwards,
+                until you have it moved (see below). It is saved with the
+                folder, and a new folder starts with the same choice. With any
+                choice but <b>Import like any other</b>, Rollport shows no
+                hidden photo in its window, and imports nothing while it cannot
+                read which photos are hidden: press <b>Check again</b>.
+            </li>
+            <li>
+                <b>Hidden photos imported earlier</b>: with a folder that puts
+                hidden photos in a <code>Hidden</code> folder and the iPhone
+                connected, the Settings say how many hidden photos were imported
+                before and are not in a <code>Hidden</code> folder. <b>Move…</b>{" "}
+                asks first, then moves them to where hidden photos are imported
+                now. They stay in your folder; nothing is deleted, nothing is
+                written over, and nothing changes on the iPhone.
+                <ul>
+                    <li>
+                        Only a file Rollport imported itself is moved, and only
+                        when it still has the name Rollport gave it and the
+                        photo's size and date. A file you renamed, moved or
+                        edited is left as it is, and the Settings say how many
+                        there are.
+                    </li>
+                    <li>
+                        Which photos are hidden is what the iPhone says now. A
+                        photo you have since deleted from the iPhone is not
+                        known to be hidden, and stays where it is.
+                    </li>
+                    <li>
+                        A photo you unhide on the iPhone later is not moved back
+                        out of the <code>Hidden</code> folder.
+                    </li>
+                </ul>
             </li>
             <li>
                 <b>Updates</b>: <b>Check for updates</b> asks GitHub which

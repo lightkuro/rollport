@@ -16,11 +16,13 @@ import {
     type Print,
     type Counts,
     type Device,
+    type Earlier,
     type Flow,
     type Folder,
     type Report,
     type Roll,
     type Run,
+    type Sorted,
 } from "../src/lib/flow.ts"
 
 const root = new URL("../", import.meta.url)
@@ -177,6 +179,11 @@ type State = {
     /// What GitHub answers Check for updates: a release's tag, 404 with
     /// no release, or no answer at all.
     release?: string | 404 | null
+    /// Hidden photos the folder imported before it kept them apart, as
+    /// hidden_earlier answers; nothing to go by when left out.
+    earlier?: Earlier
+    /// What sort_hidden answers: what it moved, or why it would not start.
+    sorted?: Sorted | string
     /// The browser's user agent, for a screen another system words its own way.
     agent?: string
 }
@@ -201,6 +208,19 @@ const menu = (page: Page, name: string) =>
 async function settings(page: Page) {
     await options(page)
     await page.getByRole("button", { name: "Settings" }).click()
+}
+
+/// The Settings, with the question about hidden photos imported earlier open.
+async function askToMove(page: Page) {
+    await settings(page)
+    await page.getByRole("button", { name: "Move…" }).click()
+}
+
+/// The question answered with Move.
+async function move(page: Page, said: RegExp) {
+    await askToMove(page)
+    await page.getByRole("button", { name: "Move", exact: true }).click()
+    await page.getByText(said).waitFor()
 }
 
 async function checkForUpdates(page: Page, said: RegExp) {
@@ -847,6 +867,66 @@ const STATES: State[] = [
         { act: settings },
     ),
     state(
+        "settings-earlier",
+        "Hidden photos imported before the folder kept them apart",
+        { folder: folder({ hidden: "folder" }) },
+        { act: settings, earlier: { files: 15, items: 12, lost: 0 } },
+    ),
+    state(
+        "settings-earlier-lost",
+        "Some of them are no longer under the names Rollport gave them",
+        { folder: folder({ hidden: "inside" }) },
+        { act: settings, earlier: { files: 1, items: 1, lost: 3 } },
+    ),
+    state(
+        "settings-earlier-asked",
+        "The question before anything moves",
+        { folder: folder({ hidden: "folder" }) },
+        { act: askToMove, earlier: { files: 15, items: 12, lost: 0 } },
+    ),
+    state(
+        "settings-earlier-asked-inside",
+        "The question, with a Hidden folder in each month",
+        { folder: folder({ hidden: "inside" }) },
+        { act: askToMove, earlier: { files: 2, items: 2, lost: 0 } },
+    ),
+    state(
+        "settings-earlier-moved",
+        "They were moved",
+        { folder: folder({ hidden: "folder" }) },
+        {
+            act: (page) => move(page, /^Moved 12 photos and videos\.$/),
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: { files: 15, items: 12, failed: 0, name: "", reason: "" },
+        },
+    ),
+    state(
+        "settings-earlier-left",
+        "One would not move, and is where it was",
+        { folder: folder({ hidden: "folder" }) },
+        {
+            act: (page) => move(page, /could not be moved/),
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: {
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            },
+        },
+    ),
+    state(
+        "settings-earlier-refused",
+        "An import in another window holds the folder",
+        { folder: folder({ hidden: "folder" }) },
+        {
+            act: (page) => move(page, /^Nothing was moved/),
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: "Another import is writing into this folder. Import again once it is done.",
+        },
+    ),
+    state(
         "settings-info",
         "An (i) says what its setting does",
         {},
@@ -987,7 +1067,19 @@ const THEMES = [
 
 /// Runs in the page before the app: the Tauri globals the app calls, answering
 /// from `flow`. Thumbnails come from the site demo's sample photos.
-function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
+function fake({
+    flow,
+    refuse,
+    earlier,
+    sorted,
+}: {
+    flow: Flow
+    refuse: string | null
+    earlier: Earlier | null
+    sorted: Sorted | string | null
+}) {
+    /// What is left to move: nothing, once a move has gone through.
+    let left = earlier
     const callbacks = new Map<number, (message: unknown) => void>()
     const listeners = new Map<string, number[]>()
     let next = 1
@@ -1042,6 +1134,17 @@ function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
             if (command === "flow") return flow
             if (command === "plugin:app|version") return "0.1.0"
             if (command === "set_layout" && refuse) throw refuse
+            if (command === "hidden_earlier") return left
+            if (command === "sort_hidden") {
+                if (typeof sorted === "string") throw sorted
+                // What moved is no longer there to move; what did not, is.
+                if (sorted && left)
+                    left =
+                        sorted.failed > 0
+                            ? { files: sorted.failed, items: 1, lost: 0 }
+                            : null
+                return sorted
+            }
             if (command === "about")
                 return {
                     commandLine:
@@ -1109,6 +1212,8 @@ for (const s of states) {
         await context.addInitScript(fake, {
             flow: s.flow,
             refuse: s.refuse ?? null,
+            earlier: s.earlier ?? null,
+            sorted: s.sorted ?? null,
         })
         await context.route("http://photos.local/**", (route) => {
             const name = new URL(route.request().url()).pathname.slice(1)

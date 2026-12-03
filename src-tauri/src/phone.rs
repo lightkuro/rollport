@@ -1211,10 +1211,13 @@ impl Lost {
 /// The file whose lock says an import is writing into the folder.
 const FOLDER_LOCK: &str = ".rollport-lock";
 
+/// What is said of a folder another import holds, before what to do about it.
+pub const HELD: &str = "Another import is writing into this folder.";
+
 /// Take the folder for this import: Err while another import holds it. The
 /// lock is the system's, so it never outlives its holder. A folder that
 /// cannot be locked at all — some network shares — is imported into without.
-fn lock_folder(destination: &Path) -> Result<Option<fs::File>, String> {
+pub fn lock_folder(destination: &Path) -> Result<Option<fs::File>, String> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1224,9 +1227,7 @@ fn lock_folder(destination: &Path) -> Result<Option<fs::File>, String> {
 
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err("Another import is writing into this folder. Import again once it is done.".into())
-        }
+        Err(fs::TryLockError::WouldBlock) => Err(format!("{HELD} Import again once it is done.")),
         Err(fs::TryLockError::Error(_)) => Ok(None),
     }
 }
@@ -1608,7 +1609,7 @@ fn holds(path: &Path, file: &Media) -> bool {
 /// settable creation date. Windows asks only for the right to change its
 /// attributes: asking to write it is refused while OneDrive, the indexer or
 /// a virus scanner has the new file open.
-fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
+pub fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
     let mut options = fs::File::options();
     options.write(true);
 
@@ -1671,27 +1672,14 @@ impl Drop for Held<'_> {
 /// a moment apart both hear yes, and the second one lands on the first one's
 /// photo. Creating it is the question and the answer in one step.
 pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
-    let stem = target
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let extension = target.extension().map(|e| e.to_string_lossy().into_owned());
+    reserve(target).on_disk("cannot write the file")
+}
 
+/// The same, with what the disk said when it would not: for a file that is
+/// moved into the folder's place for it rather than copied from the phone.
+pub fn reserve(target: PathBuf) -> std::io::Result<PathBuf> {
     for n in 0.. {
-        let candidate = match n {
-            0 => target.clone(),
-            n => {
-                let mut name = format!("{stem}_{n}");
-
-                if let Some(extension) = &extension {
-                    name.push('.');
-                    name.push_str(extension);
-                }
-
-                target.with_file_name(name)
-            }
-        };
+        let candidate = numbered(&target, n);
 
         match fs::OpenOptions::new()
             .write(true)
@@ -1700,11 +1688,29 @@ pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
         {
             Ok(_) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).on_disk("cannot write the file"),
+            Err(e) => return Err(e),
         }
     }
 
     unreachable!()
+}
+
+/// The name a file gets when its own is taken: itself first, then
+/// IMG_0001_1.HEIC, IMG_0001_2.HEIC and so on.
+pub fn numbered(target: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        return target.to_path_buf();
+    }
+
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem}_{n}");
+
+    if let Some(extension) = target.extension() {
+        name.push('.');
+        name.push_str(&extension.to_string_lossy());
+    }
+
+    target.with_file_name(name)
 }
 
 pub const RETRY: Duration = Duration::from_secs(1);
