@@ -32,8 +32,8 @@ use crate::{
     library::{Library, room},
     said,
     state::{
-        Batch, Device, Devices, End, Kind, MUTATIONS, Media, Need, Progress, Report, Settings,
-        Trouble, check_name, here, render,
+        Batch, Device, Devices, End, Hidden, Kind, MUTATIONS, Media, Need, Progress, Report,
+        Settings, Trouble, check_name, here, render,
     },
     with,
 };
@@ -138,13 +138,19 @@ pub async fn walk(
             kept = known
                 .iter()
                 .filter_map(|(path, known)| match known {
-                    Known::Kept { taken, kind, name } => Some(Media {
+                    Known::Kept {
+                        taken,
+                        kind,
+                        name,
+                        hidden,
+                    } => Some(Media {
                         path: path.clone(),
                         name: name.clone(),
                         size: 0,
                         mtime: chrono::NaiveDateTime::default(),
                         taken: *taken,
                         kind: kind.unwrap_or(Kind::of(name)),
+                        hidden: *hidden,
                     }),
                     _ => None,
                 })
@@ -276,6 +282,8 @@ async fn edits(afc: &mut AfcClient, original: &Media) -> Result<Vec<Media>, Stri
             mtime: info.modified,
             taken: original.taken,
             kind,
+            // An edit is where its photo is.
+            hidden: original.hidden,
         });
     }
 
@@ -333,6 +341,8 @@ async fn walk_dcim(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media
                 size: info.size as u64,
                 mtime: info.modified,
                 taken: here(info.modified),
+                // Only Photos' record says; `settle` reads it.
+                hidden: false,
             };
 
             if file.kind != Kind::Video {
@@ -366,6 +376,8 @@ pub enum Known {
         kind: Option<Kind>,
         /// Edited in Photos: its render sits under /PhotoData/Mutations.
         edited: bool,
+        /// In the Hidden album: shown there, and nowhere else in Photos.
+        hidden: bool,
     },
     /// An original iCloud Photos keeps on the phone outside /DCIM: taken on
     /// another device, or shared to this one. Photos names its file by an
@@ -374,9 +386,12 @@ pub enum Known {
         taken: chrono::DateTime<chrono::FixedOffset>,
         kind: Option<Kind>,
         name: String,
+        /// In the Hidden album.
+        hidden: bool,
     },
     /// Photos does not show it: it is in Recently Deleted, where it stays in
     /// /DCIM for 30 days, or it is a frame of a burst that was not picked.
+    /// Not the Hidden album: a photo there is kept, and `hidden` above.
     Hidden,
 }
 
@@ -567,11 +582,15 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
     );
     let (adjusted, has_adjustments) = (a("ZADJUSTMENTSSTATE"), a("ZHASADJUSTMENTS"));
     let (original, cloud) = (x("ZORIGINALFILENAME"), a("ZCLOUDLOCALSTATE"));
+    // The Hidden album. Its own column: a hidden photo is neither trashed
+    // nor a burst frame nobody picked.
+    let in_hidden = a("ZHIDDEN");
 
     let mut rows = db.prepare(&format!(
         "SELECT a.ZDIRECTORY, a.ZFILENAME, {created}, {trashed}, {zone},
                 {burst} IS NOT NULL AND {visibility} != 0, {kind},
-                COALESCE({adjusted}, 0) > 0 OR COALESCE({has_adjustments}, 0) = 1, {original}
+                COALESCE({adjusted}, 0) > 0 OR COALESCE({has_adjustments}, 0) = 1, {original},
+                COALESCE({in_hidden}, 0) != 0
          FROM {table} a {join}
          WHERE (a.ZDIRECTORY LIKE 'DCIM/%'
                 OR ({cloud} = 1 AND (a.ZDIRECTORY LIKE 'PhotoData/CPLAssets%'
@@ -602,6 +621,7 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
         };
         let edited: Option<bool> = row.get(7)?;
         let original: Option<String> = row.get(8)?;
+        let hidden: bool = row.get(9)?;
 
         if trashed.unwrap_or(0) != 0 || unpicked.unwrap_or(false) {
             return Ok(Some((path, Known::Hidden)));
@@ -624,7 +644,15 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
 
         if !path.starts_with("/DCIM/") {
             let name = original.filter(|name| !name.is_empty()).unwrap_or(file);
-            return Ok(Some((path, Known::Kept { taken, kind, name })));
+            return Ok(Some((
+                path,
+                Known::Kept {
+                    taken,
+                    kind,
+                    name,
+                    hidden,
+                },
+            )));
         }
 
         let edited = edited.unwrap_or(false);
@@ -634,6 +662,7 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
                 taken,
                 kind,
                 edited,
+                hidden,
             },
         )))
     })?
@@ -668,10 +697,27 @@ pub fn settle(media: &mut Vec<Media>, known: &HashMap<String, Known>) {
 
     media.retain(|file| !held.contains(&stem(&file.path)));
 
+    // A Live Photo's clip has no row of its own, and is hidden with its
+    // still: by the name they share, as it is paired everywhere else.
+    let hidden: HashSet<String> = known
+        .iter()
+        .filter(|(_, known)| matches!(known, Known::Taken { hidden: true, .. }))
+        .map(|(path, _)| stem(path))
+        .collect();
+
     for file in media.iter_mut() {
-        if let Some(Known::Taken { taken, kind, .. }) = known.get(&file.path) {
-            file.taken = *taken;
-            file.kind = kind.unwrap_or(file.kind);
+        match known.get(&file.path) {
+            Some(Known::Taken {
+                taken,
+                kind,
+                hidden,
+                ..
+            }) => {
+                file.taken = *taken;
+                file.kind = kind.unwrap_or(file.kind);
+                file.hidden = *hidden;
+            }
+            _ => file.hidden = hidden.contains(&stem(&file.path)),
         }
     }
 }
@@ -843,6 +889,7 @@ pub async fn copy_all(
     // Opening rollport-library.db is blocking work, kept off the async workers.
     let opened = tokio::task::spawn_blocking({
         let destination = destination.to_path_buf();
+        let written = settings.clone();
 
         move || {
             // Before anything is written: another import into this folder, from
@@ -854,7 +901,7 @@ pub async fn copy_all(
             // not something we had written to. Files are named with the layout
             // it then holds: one that has imported keeps its own.
             let library = Library::create(&destination)?;
-            library.write_settings(&settings)?;
+            library.write_settings(&written)?;
 
             let layout = library
                 .setting("layout")?
@@ -870,6 +917,9 @@ pub async fn copy_all(
 
     // Held until the copy returns, and let go by the system if the app dies.
     let (library, layout, _lock) = opened?;
+    // What becomes of hidden photos: the answer the run was started with,
+    // which is the one just written into the folder.
+    let hidden = settings.hidden.unwrap_or_default();
     let fetch = Arc::new(media);
 
     let files = fetch.len();
@@ -962,6 +1012,7 @@ pub async fn copy_all(
                         file,
                         &destination,
                         &layout,
+                        hidden,
                         &cancel,
                         &streamed,
                         &held,
@@ -1020,7 +1071,9 @@ pub async fn copy_all(
                     landed.push(file);
 
                     // A Live Photo's clip has no thumbnail; its still stands for it.
-                    if !file.is_live_video() && !file.is_edit() {
+                    // A hidden photo kept from the rest is not shown either.
+                    if !file.is_live_video() && !file.is_edit() && !(file.hidden && hidden.veils())
+                    {
                         latest = Some(file.path.clone());
                     }
 
@@ -1104,7 +1157,7 @@ pub async fn copy_all(
     }
 
     let end = ending(fatal, full, cancel.load(Ordering::Relaxed));
-    let landed = Batch::of(landed);
+    let landed = Batch::shown(landed, hidden.veils());
 
     Ok(Report {
         imported: landed.items,
@@ -1279,15 +1332,23 @@ impl<T> Local<T> for Result<T, std::io::Error> {
     }
 }
 
-pub async fn copy(
-    afc: &mut AfcClient,
+/// Where a file is to land in the folder, or that the folder has it.
+#[derive(Debug, PartialEq)]
+pub enum Landing {
+    /// On disk already, under a name this folder gives or gave it.
+    Already,
+    /// To be fetched to this path, whose folder is there.
+    At(PathBuf),
+}
+
+/// Where this file goes in the folder: its name by the layout, in the place
+/// the folder keeps hidden photos if it is one.
+pub fn landing(
     file: &Media,
     destination: &Path,
     layout: &str,
-    cancel: &AtomicBool,
-    streamed: &AtomicU64,
-    held: &Mutex<u64>,
-) -> Result<Copied, Failed> {
+    hidden: Hidden,
+) -> Result<Landing, Failed> {
     let name = &file.name;
     let rendered = render(layout, name, file.taken.naive_local());
 
@@ -1300,12 +1361,10 @@ pub async fn copy(
         ));
     }
 
-    let target = destination.join(rendered);
-
-    // A layout with slashes in it means folders that may not exist yet.
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).on_disk("cannot make the folder")?;
-    }
+    // A hidden photo goes where the folder keeps those; any other file, and
+    // every file in a folder that keeps them with the rest, where the layout
+    // says.
+    let target = destination.join(placed(&rendered, file.hidden, hidden));
 
     // The name is derived from the file, so a file we copied before lands on
     // the name it already has. Size alone is not enough to say it is the same
@@ -1317,9 +1376,44 @@ pub async fn copy(
     // not known here.
     let named_before = destination.join(render(layout, name, here(file.mtime).naive_local()));
 
-    if holds(&target, file) || (!file.is_live_video() && holds(&named_before, file)) {
-        return Ok(Copied::Already);
+    // The folder may also have it where another answer about hidden photos
+    // put it: imported before the photo was hidden, or before the folder was
+    // told to keep hidden photos apart. It is the same file there, and a
+    // second copy helps nobody. Where this answer puts it is one of those
+    // places.
+    let anywhere = Hidden::ALL
+        .iter()
+        .any(|other| holds(&destination.join(other.places(&rendered)), file));
+
+    if anywhere || (!file.is_live_video() && holds(&named_before, file)) {
+        return Ok(Landing::Already);
     }
+
+    // A layout with slashes in it means folders that may not exist yet. Made
+    // only for a file that is going to be fetched, so a Hidden folder is
+    // never made and left empty.
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).on_disk("cannot make the folder")?;
+    }
+
+    Ok(Landing::At(target))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn copy(
+    afc: &mut AfcClient,
+    file: &Media,
+    destination: &Path,
+    layout: &str,
+    hidden: Hidden,
+    cancel: &AtomicBool,
+    streamed: &AtomicU64,
+    held: &Mutex<u64>,
+) -> Result<Copied, Failed> {
+    let target = match landing(file, destination, layout, hidden)? {
+        Landing::Already => return Ok(Copied::Already),
+        Landing::At(target) => target,
+    };
 
     // Room for this file beside the ones still arriving, held until it is
     // whole or gone. While they arrive it waits for them: what they land is
@@ -1457,6 +1551,16 @@ pub async fn copy(
     }
 
     Ok(Copied::Fetched)
+}
+
+/// A file's name in the folder, with the folder's answer about hidden
+/// photos: only a hidden one is moved by it.
+pub fn placed(rendered: &str, is_hidden: bool, hidden: Hidden) -> String {
+    if is_hidden {
+        hidden.places(rendered)
+    } else {
+        rendered.to_string()
+    }
 }
 
 /// Whether this file on disk is that one from the phone: the same size, and
@@ -2204,6 +2308,7 @@ mod tests {
             mtime: when(at),
             taken: when(at).and_utc().fixed_offset(),
             kind: Kind::Photo,
+            hidden: false,
         };
 
         let mut media = vec![
@@ -2276,6 +2381,7 @@ mod tests {
             taken: chrono::DateTime::parse_from_rfc3339(text).unwrap(),
             kind,
             edited,
+            hidden: false,
         };
 
         // 810000000 seconds after 2001-01-01 is 2026-09-02 00:00:00 UTC.
@@ -2343,6 +2449,7 @@ mod tests {
             taken,
             kind,
             edited,
+            hidden,
         } = known["/DCIM/100APPLE/IMG_0001.PNG"]
         else {
             panic!("an old database still dates its photos")
@@ -2350,6 +2457,8 @@ mod tests {
         assert_eq!(taken.timestamp(), 810_000_000 + APPLE_EPOCH);
         assert_eq!(kind, Some(Kind::Screenshot));
         assert!(edited);
+        // An iOS whose record has no such column hides nothing.
+        assert!(!hidden);
     }
 
     /// With iCloud Photos, the originals of photos from other devices that
@@ -2388,6 +2497,199 @@ mod tests {
         assert_eq!(name("/PhotoData/CPLAssets/group3/C3D4.HEIC"), "C3D4.HEIC");
         // One only in iCloud, and photos synced from a computer, stay out.
         assert_eq!(known.len(), 2);
+    }
+
+    /// The Hidden album is a column of its own. A photo there is kept, not
+    /// deleted, so it is still a photo of the camera roll; its Live Photo
+    /// clip, which has no row, is hidden with it.
+    #[test]
+    fn photos_says_which_files_are_in_the_hidden_album() {
+        let dir = std::env::temp_dir().join(format!("rollport-hidden-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Photos.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
+                     ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP, ZTRASHEDSTATE INTEGER,
+                     ZHIDDEN INTEGER, ZCLOUDLOCALSTATE INTEGER);
+                 CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY,
+                     ZASSET INTEGER, ZORIGINALFILENAME VARCHAR);
+                 INSERT INTO ZASSET VALUES
+                     (1, 'DCIM/100APPLE', 'IMG_0001.HEIC', 810000000, 0, 1, 0),
+                     (2, 'DCIM/100APPLE', 'IMG_0002.HEIC', 810000000, 0, 0, 0),
+                     (3, 'DCIM/100APPLE', 'IMG_0003.HEIC', 810000000, 0, NULL, 0),
+                     (4, 'DCIM/100APPLE', 'IMG_0004.HEIC', 810000000, 1, 1, 0),
+                     (5, 'PhotoData/CPLAssets/group1', 'A1B2.JPG', 810000000, 0, 1, 1),
+                     (6, 'PhotoData/CPLAssets/group1', 'C3D4.JPG', 810000000, 0, 0, 1);",
+            )
+            .unwrap();
+
+        let known = read_photos(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let hidden = |path: &str| match &known[path] {
+            Known::Taken { hidden, .. } | Known::Kept { hidden, .. } => *hidden,
+            Known::Hidden => panic!("{path} is not shown by Photos at all"),
+        };
+        assert!(hidden("/DCIM/100APPLE/IMG_0001.HEIC"));
+        assert!(!hidden("/DCIM/100APPLE/IMG_0002.HEIC"));
+        assert!(!hidden("/DCIM/100APPLE/IMG_0003.HEIC"));
+        // Deleted from the Hidden album: gone, like anything deleted.
+        assert_eq!(known["/DCIM/100APPLE/IMG_0004.HEIC"], Known::Hidden);
+        // An original iCloud keeps on the phone says so too.
+        assert!(hidden("/PhotoData/CPLAssets/group1/A1B2.JPG"));
+        assert!(!hidden("/PhotoData/CPLAssets/group1/C3D4.JPG"));
+
+        let file = |path: &str| Media::at(path, "2026-11-02 10:00:00");
+        let mut media = vec![
+            file("/DCIM/100APPLE/IMG_0001.HEIC"),
+            file("/DCIM/100APPLE/IMG_0001.MOV"),
+            file("/DCIM/100APPLE/IMG_0002.HEIC"),
+            file("/DCIM/100APPLE/IMG_0002.MOV"),
+            file("/DCIM/100APPLE/IMG_0004.HEIC"),
+            // Photos has no row for it.
+            file("/DCIM/100APPLE/IMG_0009.JPG"),
+        ];
+        settle(&mut media, &known);
+
+        let said: Vec<(&str, bool)> = media
+            .iter()
+            .map(|file| (file.path.as_str(), file.hidden))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("/DCIM/100APPLE/IMG_0001.HEIC", true),
+                ("/DCIM/100APPLE/IMG_0001.MOV", true),
+                ("/DCIM/100APPLE/IMG_0002.HEIC", false),
+                ("/DCIM/100APPLE/IMG_0002.MOV", false),
+                ("/DCIM/100APPLE/IMG_0009.JPG", false),
+            ]
+        );
+    }
+
+    /// Where files land for each answer, in a real folder: a hidden photo in
+    /// the folder's Hidden place, any other where it always went, and neither
+    /// fetched a second time when the folder has it under another answer.
+    #[test]
+    fn files_land_where_the_folder_keeps_them_and_only_once() {
+        let dir = std::env::temp_dir().join(format!("rollport-landing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let layout = "{taken:%Y}/{taken:%m}/{name}";
+
+        let plain = Media {
+            size: 42,
+            ..Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11")
+        };
+        let secret = Media {
+            hidden: true,
+            ..Media {
+                size: 42,
+                ..Media::at("/DCIM/100APPLE/IMG_0002.HEIC", "2026-09-02 15:04:11")
+            }
+        };
+        let at = |path: &str| Ok(Landing::At(dir.join(path)));
+
+        // A photo that is not hidden goes where the layout says, whatever
+        // the folder does with hidden ones.
+        for mode in Hidden::ALL {
+            assert_eq!(
+                landing(&plain, &dir, layout, mode).map_err(|e| format!("{e:?}")),
+                at("2026/09/IMG_0001.HEIC"),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            landing(&secret, &dir, layout, Hidden::Include).map_err(|e| format!("{e:?}")),
+            at("2026/09/IMG_0002.HEIC")
+        );
+        // No Hidden folder is made before a hidden photo is to be fetched.
+        assert!(!dir.join("Hidden").exists());
+        assert!(!dir.join("2026/09/Hidden").exists());
+
+        assert_eq!(
+            landing(&secret, &dir, layout, Hidden::Folder).map_err(|e| format!("{e:?}")),
+            at("Hidden/2026/09/IMG_0002.HEIC")
+        );
+        assert!(dir.join("Hidden/2026/09").is_dir());
+        assert_eq!(
+            landing(&secret, &dir, layout, Hidden::Inside).map_err(|e| format!("{e:?}")),
+            at("2026/09/Hidden/IMG_0002.HEIC")
+        );
+        assert!(dir.join("2026/09/Hidden").is_dir());
+
+        // Imported with the rest before the folder kept hidden photos apart:
+        // it is there, so it is not fetched again into the Hidden folder.
+        let before = dir.join("2026/09/IMG_0002.HEIC");
+        fs::write(&before, [0; 42]).unwrap();
+        stamp(&before, secret.taken).unwrap();
+        for mode in Hidden::ALL {
+            assert_eq!(
+                landing(&secret, &dir, layout, mode).map_err(|e| format!("{e:?}")),
+                Ok(Landing::Already),
+                "{mode:?}"
+            );
+        }
+
+        // And the other way: imported into a Hidden folder, then no longer
+        // hidden on the iPhone, or the folder now keeps them with the rest.
+        fs::remove_file(&before).unwrap();
+        for place in [
+            "Hidden/2026/09/IMG_0002.HEIC",
+            "2026/09/Hidden/IMG_0002.HEIC",
+        ] {
+            let kept = dir.join(place);
+            fs::write(&kept, [0; 42]).unwrap();
+            stamp(&kept, secret.taken).unwrap();
+            for mode in Hidden::ALL {
+                for is_hidden in [true, false] {
+                    let file = Media {
+                        hidden: is_hidden,
+                        ..secret.clone()
+                    };
+                    assert_eq!(
+                        landing(&file, &dir, layout, mode).map_err(|e| format!("{e:?}")),
+                        Ok(Landing::Already),
+                        "{place} {mode:?} {is_hidden}"
+                    );
+                }
+            }
+            fs::remove_file(&kept).unwrap();
+        }
+
+        // Another photo of the same name and size, taken at another time, is
+        // not that file.
+        let other = dir.join("2026/09/IMG_0002.HEIC");
+        fs::write(&other, [0; 42]).unwrap();
+        stamp(&other, secret.taken + chrono::Duration::seconds(5)).unwrap();
+        assert_eq!(
+            landing(&secret, &dir, layout, Hidden::Folder).map_err(|e| format!("{e:?}")),
+            at("Hidden/2026/09/IMG_0002.HEIC")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only a hidden photo is moved by what the folder does with those.
+    #[test]
+    fn only_a_hidden_file_goes_to_the_hidden_folder() {
+        let name = "2026/09/IMG_0001.HEIC";
+
+        for mode in Hidden::ALL {
+            assert_eq!(placed(name, false, mode), name, "{mode:?}");
+        }
+        assert_eq!(placed(name, true, Hidden::Include), name);
+        assert_eq!(
+            placed(name, true, Hidden::Folder),
+            "Hidden/2026/09/IMG_0001.HEIC"
+        );
+        assert_eq!(
+            placed(name, true, Hidden::Inside),
+            "2026/09/Hidden/IMG_0001.HEIC"
+        );
     }
 
     #[test]
@@ -2429,6 +2731,7 @@ mod tests {
                     taken,
                     kind: None,
                     edited: false,
+                    hidden: false,
                 },
             ),
             ("/DCIM/100APPLE/IMG_0004.HEIC".to_string(), Known::Hidden),
@@ -2438,6 +2741,7 @@ mod tests {
                     taken,
                     kind: None,
                     edited: false,
+                    hidden: false,
                 },
             ),
         ]);
@@ -2531,6 +2835,7 @@ mod tests {
                     mtime: info.modified,
                     taken: *taken,
                     kind: Kind::Photo,
+                    hidden: false,
                 });
                 break;
             }
@@ -2547,6 +2852,7 @@ mod tests {
             &file,
             &dir,
             layout,
+            Hidden::Include,
             &AtomicBool::new(false),
             &AtomicU64::new(0),
             &Mutex::new(0),
@@ -2565,6 +2871,7 @@ mod tests {
             &file,
             &dir,
             layout,
+            Hidden::Include,
             &AtomicBool::new(false),
             &AtomicU64::new(0),
             &Mutex::new(0),
@@ -2584,6 +2891,7 @@ mod tests {
             &file,
             &dir,
             layout,
+            Hidden::Include,
             &AtomicBool::new(false),
             &AtomicU64::new(0),
             &Mutex::new(0),
@@ -2614,6 +2922,7 @@ mod tests {
             size: info.size as u64,
             mtime: info.modified,
             taken,
+            hidden: false,
         };
         let found = edits(&mut afc, &original).await.unwrap();
         let edit = found.first().expect("its render");
@@ -2622,6 +2931,7 @@ mod tests {
             edit,
             &dir,
             layout,
+            Hidden::Include,
             &AtomicBool::new(false),
             &AtomicU64::new(0),
             &Mutex::new(0),
@@ -2653,6 +2963,7 @@ mod tests {
             // Before 1970: a date somebody set in Photos.
             taken: chrono::DateTime::parse_from_rfc3339("1965-05-01T08:00:00+01:00").unwrap(),
             kind: Kind::Photo,
+            hidden: false,
         };
         let dated = |at: chrono::DateTime<chrono::FixedOffset>| {
             stamp(&path, at).unwrap();

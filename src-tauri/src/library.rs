@@ -3,7 +3,8 @@ use std::{collections::HashSet, path::Path};
 use crate::{
     Context,
     state::{
-        FolderFacts, Media, Range, Settings, Takes, check_layout, default_layout, shown, stored,
+        FolderFacts, Hidden, Media, Range, Settings, Takes, check_layout, default_layout, shown,
+        stored,
     },
 };
 
@@ -75,6 +76,11 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
                 Some(kinds) => Takes::read(&kinds),
                 None => Takes::read_0_1_0(&library.setting("takes")?.unwrap_or_default()),
             },
+            // One a newer version wrote in words this one does not know is
+            // one the folder has not said, as far as this version can keep it.
+            hidden: library
+                .setting("hidden")?
+                .and_then(|hidden| Hidden::named(&hidden)),
         },
         ..plain
     })
@@ -133,16 +139,19 @@ fn keys(library: &Library) -> Result<(HashSet<Key>, Option<i64>), String> {
 }
 
 /// The files of this camera roll the folder takes, in the range, and has
-/// not taken yet: with no keys, all it takes.
+/// not taken yet: with no keys, all it takes. Not the hidden ones where the
+/// folder leaves those on the iPhone.
 pub fn wanted<'a>(
     media: &'a [Media],
     takes: Takes,
     range: Range,
     keys: &'a HashSet<Key>,
+    hidden: Hidden,
 ) -> impl Iterator<Item = &'a Media> {
     media
         .iter()
         .filter(move |file| takes.takes(file))
+        .filter(move |file| !(file.hidden && hidden == Hidden::Skip))
         // The day it was taken where it was taken: the day the Photos app
         // shows, and the day the file is named with.
         .filter(move |file| range.takes(file.taken.date_naive()))
@@ -348,6 +357,12 @@ impl Library {
     pub fn write_settings(&self, settings: &Settings) -> Result<(), String> {
         self.set("kinds", &settings.takes.stored())?;
 
+        // Only an answer somebody gave: a folder that has never said keeps
+        // following the one given on each computer.
+        if let Some(hidden) = settings.hidden {
+            self.set("hidden", hidden.name())?;
+        }
+
         if self.imported()? == 0 {
             self.set("layout", &stored(&settings.layout))?;
         }
@@ -540,6 +555,7 @@ mod tests {
         let first = Settings {
             layout: "{taken:%Y}/{name}".into(),
             takes: Takes::read_0_1_0("photos"),
+            hidden: None,
         };
 
         library.write_settings(&first).unwrap();
@@ -552,6 +568,7 @@ mod tests {
                 // Photos only: a lone word 0.1.0 also wrote, with another
                 // meaning there.
                 takes: Takes::read("photos"),
+                hidden: Some(Hidden::Folder),
             })
             .unwrap();
 
@@ -563,6 +580,10 @@ mod tests {
             Some("{mtime:%Y}/{name}")
         );
         assert_eq!(settings.takes, Takes::read("photos"));
+        // What becomes of hidden photos can change at any time, and is only
+        // there once somebody has said.
+        assert_eq!(first.hidden, None);
+        assert_eq!(settings.hidden, Some(Hidden::Folder));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -590,10 +611,70 @@ mod tests {
             let day = day.parse().unwrap();
             Range::Between { from: day, to: day }
         };
-        let taken = |range| wanted(&photo, Takes::EVERYTHING, range, &HashSet::new()).count();
+        let taken = |range| {
+            wanted(
+                &photo,
+                Takes::EVERYTHING,
+                range,
+                &HashSet::new(),
+                Hidden::Include,
+            )
+            .count()
+        };
 
         assert_eq!(taken(on("2026-09-04")), 1);
         assert_eq!(taken(on("2026-09-03")), 0);
+    }
+
+    /// The folder's answer about hidden photos is kept in it, in a word an
+    /// older version leaves alone; a folder nobody asked has none.
+    #[test]
+    fn a_library_keeps_what_becomes_of_hidden_photos() {
+        let dir = folder("hidden");
+        let library = Library::create(&dir).unwrap();
+
+        library.write_settings(&Settings::default()).unwrap();
+        assert_eq!(library.setting("hidden").unwrap(), None);
+        assert_eq!(read_folder(&dir).unwrap().settings.hidden, None);
+
+        for mode in Hidden::ALL {
+            library
+                .write_settings(&Settings {
+                    hidden: Some(mode),
+                    ..Settings::default()
+                })
+                .unwrap();
+            assert_eq!(read_folder(&dir).unwrap().settings.hidden, Some(mode));
+        }
+        assert_eq!(
+            library.setting("hidden").unwrap().as_deref(),
+            Some("inside")
+        );
+
+        // A word from a newer version is no answer this one can keep.
+        library.set("hidden", "encrypted").unwrap();
+        assert_eq!(read_folder(&dir).unwrap().settings.hidden, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_photos_are_left_out_only_where_the_folder_leaves_them() {
+        let media = [
+            file("/DCIM/100APPLE/IMG_0001.HEIC"),
+            Media {
+                hidden: true,
+                ..file("/DCIM/100APPLE/IMG_0002.HEIC")
+            },
+        ];
+        let none = HashSet::new();
+        let taken =
+            |hidden| wanted(&media, Takes::EVERYTHING, Range::Everything, &none, hidden).count();
+
+        assert_eq!(taken(Hidden::Include), 2);
+        assert_eq!(taken(Hidden::Folder), 2);
+        assert_eq!(taken(Hidden::Inside), 2);
+        assert_eq!(taken(Hidden::Skip), 1);
     }
 
     #[test]
@@ -605,9 +686,15 @@ mod tests {
         ];
         let keys = HashSet::from([key(&media[1])]);
 
-        let new: Vec<_> = wanted(&media, Takes::EVERYTHING, Range::Everything, &keys)
-            .map(|file| file.path.as_str())
-            .collect();
+        let new: Vec<_> = wanted(
+            &media,
+            Takes::EVERYTHING,
+            Range::Everything,
+            &keys,
+            Hidden::Include,
+        )
+        .map(|file| file.path.as_str())
+        .collect();
         assert_eq!(
             new,
             [

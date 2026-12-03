@@ -17,7 +17,8 @@ use tauri::{
 use library::{Library, read_folder};
 use phone::{copy_all, walk, watch};
 use state::{
-    End, Flow, Folder, FolderFacts, Import, Next, Range, Reading, Report, Roll, State, Takes,
+    End, Flow, Folder, FolderFacts, Hidden, Import, Next, Range, Reading, Report, Roll, State,
+    Takes,
 };
 
 trait Context<T> {
@@ -34,6 +35,11 @@ impl<T, E: std::fmt::Display> Context<T> for Result<T, E> {
 /// window is drawn: all the app itself remembers. Every answer about
 /// importing belongs to a folder and lives in its rollport-library.db, so
 /// there are no preferences here to grow.
+///
+/// But one: what becomes of hidden photos is also kept here, as the answer
+/// last given, for every folder that has never said. A new folder that took
+/// hidden photos in with the rest, after somebody said to leave them on the
+/// iPhone, would be the wrong surprise.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct Remembered {
@@ -41,6 +47,9 @@ struct Remembered {
     /// By `phone_key`, so the file names no phone.
     folders: HashMap<String, PathBuf>,
     zoom: Option<f64>,
+    hidden: Option<Hidden>,
+    /// The Settings show their Advanced tab.
+    advanced: bool,
 }
 
 impl Remembered {
@@ -568,6 +577,26 @@ async fn set_takes(takes: Takes, app: AppHandle) {
     write_settings(&app, changed).await
 }
 
+/// What becomes of the photos in the iPhone's Hidden album, from now on: in
+/// this folder, and in every folder that has never said.
+#[tauri::command]
+async fn set_hidden(hidden: Hidden, app: AppHandle) {
+    // Refused while a copy runs: it goes by the answer it started with.
+    let Some(changed) = with(&app, |state| state.set_hidden(hidden)) else {
+        return;
+    };
+
+    Remembered::change(&app, |remembered| remembered.hidden = Some(hidden));
+    write_settings(&app, changed).await
+}
+
+/// Show or put away the Advanced tab of the Settings, and remember it.
+#[tauri::command]
+fn set_advanced(advanced: bool, app: AppHandle) {
+    with(&app, |state| state.advanced = advanced);
+    Remembered::change(&app, |remembered| remembered.advanced = advanced);
+}
+
 /// Say what this folder names files, or hear why it cannot.
 #[tauri::command]
 async fn set_layout(layout: String, app: AppHandle) -> Result<(), &'static str> {
@@ -847,6 +876,8 @@ pub fn run() {
                         .map(|pictures| pictures.join("iPhone")),
                 };
                 state.folders = remembered.folders;
+                state.hidden = remembered.hidden.unwrap_or_default();
+                state.advanced = remembered.advanced;
             });
 
             // Opening where you left off is the same answer as choosing it.
@@ -870,6 +901,8 @@ pub fn run() {
             cancel_import,
             set_range,
             set_takes,
+            set_hidden,
+            set_advanced,
             set_layout,
             rescan,
             reveal_destination,
