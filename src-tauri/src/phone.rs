@@ -33,7 +33,7 @@ use crate::{
     said,
     state::{
         Batch, Device, Devices, End, Hidden, Kind, MUTATIONS, Media, Need, Progress, Report,
-        Settings, Trouble, check_name, here, render,
+        Settings, Trouble, check_name, here, portable, render,
     },
     with,
 };
@@ -643,7 +643,12 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
             .map_or_else(|| here(utc), |zone| utc.and_utc().with_timezone(&zone));
 
         if !path.starts_with("/DCIM/") {
-            let name = original.filter(|name| !name.is_empty()).unwrap_or(file);
+            // The name it had where it came from, as far as a folder can
+            // hold it; Photos' own name for the file when none of it can.
+            let name = original
+                .map(|name| portable(&name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or(file);
             return Ok(Some((
                 path,
                 Known::Kept {
@@ -1108,6 +1113,13 @@ pub async fn copy_all(
                     lost.add(&file.name, reason.into(), cancel.load(Ordering::Relaxed));
                     Ok(())
                 }
+                // One file the folder has no name for, as one too large is
+                // one it has no room for: the rest still arrive.
+                Err(Failed::Name) => {
+                    let reason = "its name cannot be used for a file in this folder";
+                    lost.add(&file.name, reason.into(), cancel.load(Ordering::Relaxed));
+                    Ok(())
+                }
             };
 
             if let Err(reason) = recorded {
@@ -1313,6 +1325,10 @@ pub enum Failed {
     /// Larger than one file on this disk may be: FAT32 stops at 4 GB. No
     /// other try will fit it, and the rest of the camera roll still does.
     TooLarge,
+    /// Its own name is one the folder cannot hold, or the disk cannot: a
+    /// character Windows refuses, or more of them than a name may have. No
+    /// other try will change it, and every other file has a name of its own.
+    Name,
 }
 
 /// Anything the folder end of a copy says is the end of the run.
@@ -1327,6 +1343,9 @@ impl<T> Local<T> for Result<T, std::io::Error> {
             // past what the room check saw: the same as not fitting at all.
             std::io::ErrorKind::StorageFull => Failed::Full,
             std::io::ErrorKind::FileTooLarge => Failed::TooLarge,
+            // The scratch name is short and plain, so this is the real name:
+            // too long for the disk once the layout has added to it.
+            std::io::ErrorKind::InvalidFilename => Failed::Name,
             _ => Failed::Folder(format!("{what}: {e}")),
         })
     }
@@ -1356,9 +1375,18 @@ pub fn landing(
     // have been written into rollport-library.db by hand or by an older run. Leaving the
     // file on the phone and saying why beats writing outside the folder.
     if check_name(&rendered).is_err() {
-        return Err(Failed::Folder(
-            "the naming pattern gives this file no name in the folder".into(),
-        ));
+        // Whose doing it is decides what it ends. A layout that names a
+        // plain file no better fails every file, and the run with them. One
+        // that names a plain file well was given a name it cannot use: that
+        // file stays on the phone, and the rest are still worth copying.
+        let plain = render(layout, "IMG_0001.HEIC", file.taken.naive_local());
+
+        return Err(match check_name(&plain) {
+            Ok(()) => Failed::Name,
+            Err(_) => {
+                Failed::Folder("the naming pattern gives this file no name in the folder".into())
+            }
+        });
     }
 
     // A hidden photo goes where the folder keeps those; any other file, and
@@ -2049,6 +2077,14 @@ mod tests {
             fat32.on_disk("cannot write the file"),
             Err(Failed::TooLarge)
         ));
+
+        // A name longer than the disk allows: that file too, not the run.
+        let long: Result<(), std::io::Error> =
+            Err(std::io::Error::from(std::io::ErrorKind::InvalidFilename));
+        assert!(matches!(
+            long.on_disk("cannot write the file"),
+            Err(Failed::Name)
+        ));
     }
 
     #[test]
@@ -2497,6 +2533,111 @@ mod tests {
         assert_eq!(name("/PhotoData/CPLAssets/group3/C3D4.HEIC"), "C3D4.HEIC");
         // One only in iCloud, and photos synced from a computer, stay out.
         assert_eq!(known.len(), 2);
+    }
+
+    /// An original from a Mac or an app can have a name no Windows folder
+    /// holds. It is imported under the nearest name that works; before, the
+    /// import ended at it, every time, with every original after it.
+    #[test]
+    fn an_original_with_a_name_no_folder_holds_gets_one_that_works() {
+        let dir = std::env::temp_dir().join(format!("rollport-names-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Photos.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
+                     ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP, ZCLOUDLOCALSTATE INTEGER);
+                 CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY,
+                     ZASSET INTEGER, ZORIGINALFILENAME VARCHAR);
+                 INSERT INTO ZASSET VALUES
+                     (1, 'PhotoData/CPLAssets/group1', 'A1.JPG', 810000000, 1),
+                     (2, 'PhotoData/CPLAssets/group1', 'B2.JPG', 810000000, 1),
+                     (3, 'PhotoData/CPLAssets/group1', 'C3.JPG', 810000000, 1),
+                     (4, 'PhotoData/CPLAssets/group1', 'D4.JPG', 810000000, 1);
+                 INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES
+                     (1, 1, 'what?.jpg'), (2, 2, '2024:05:01 party.jpg'),
+                     (3, 3, '../../outside.jpg'), (4, 4, '...');",
+            )
+            .unwrap();
+
+        let known = read_photos(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let name = |path: &str| match &known[path] {
+            Known::Kept { name, .. } => name.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(name("/PhotoData/CPLAssets/group1/A1.JPG"), "what_.jpg");
+        assert_eq!(
+            name("/PhotoData/CPLAssets/group1/B2.JPG"),
+            "2024_05_01 party.jpg"
+        );
+        // Never a way out of the folder, and never a folder of its own.
+        assert_eq!(
+            name("/PhotoData/CPLAssets/group1/C3.JPG"),
+            ".._.._outside.jpg"
+        );
+        // Nothing left of it: the name Photos gave the file.
+        assert_eq!(name("/PhotoData/CPLAssets/group1/D4.JPG"), "D4.JPG");
+
+        for (path, known) in &known {
+            let Known::Kept { name, .. } = known else {
+                panic!("{path}")
+            };
+            for layout in ["{name}", "{taken:%Y}/{taken:%m}/{name}"] {
+                let rendered = render(layout, name, chrono::NaiveDateTime::default());
+                assert!(check_name(&rendered).is_ok(), "{rendered}");
+            }
+        }
+    }
+
+    /// A name the folder cannot hold is that file's trouble, and a layout
+    /// that names nothing well is the folder's.
+    #[test]
+    fn a_name_the_folder_cannot_hold_leaves_one_file_not_the_run() {
+        let dir = std::env::temp_dir().join(format!("rollport-badname-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let odd = Media {
+            name: "what?.jpg".into(),
+            ..Media::at("/PhotoData/CPLAssets/group1/A1.JPG", "2026-09-02 15:04:11")
+        };
+        let plain = Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11");
+
+        for mode in Hidden::ALL {
+            assert!(
+                matches!(
+                    landing(&odd, &dir, "{taken:%Y}/{name}", mode),
+                    Err(Failed::Name)
+                ),
+                "{mode:?}"
+            );
+        }
+        // Not worth another try, and nothing was made for it.
+        assert!(!worth_again(&Err(Failed::Name)));
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+
+        // A layout written into the folder by hand that no file can use.
+        assert!(matches!(
+            landing(&plain, &dir, "../{name}", Hidden::Include),
+            Err(Failed::Folder(_))
+        ));
+        assert!(matches!(
+            landing(&odd, &dir, "{taken:%H:%M}_{name}", Hidden::Include),
+            Err(Failed::Folder(_))
+        ));
+
+        // A name too long for the disk is found when the file is claimed.
+        #[cfg(unix)]
+        {
+            let long = dir.join(format!("{}.jpg", "x".repeat(300)));
+            assert!(matches!(claim(long), Err(Failed::Name)));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The Hidden album is a column of its own. A photo there is kept, not
