@@ -6,9 +6,13 @@ import { describe, test } from "node:test"
 import {
     EVERYTHING,
     QUIET,
+    earlierSaid,
     hiddenPlace,
+    lostSaid,
     named,
     newer,
+    sortAsk,
+    sortedSaid,
     prints,
     screen,
     when,
@@ -622,6 +626,66 @@ describe("where a hidden photo goes", () => {
 })
 
 describe("which version is newer", () => {
+    test("hidden photos imported earlier are counted as photos, and asked about with their files", () => {
+        const none = { files: 0, items: 0, lost: 0 }
+        assert.equal(earlierSaid(none), "")
+        assert.equal(lostSaid(none), "")
+
+        const one = { files: 1, items: 1, lost: 1 }
+        assert.equal(
+            earlierSaid(one),
+            "1 hidden photo or video imported earlier is not in a Hidden folder.",
+        )
+        // One file for one photo needs no second number.
+        assert.equal(sortAsk(one), "Move 1 photo or video?")
+        assert.match(lostSaid(one), /^1 hidden file .* is left as it is\.$/)
+
+        // A Live Photo is two files, and an edit one of its own.
+        const many = { files: 1500, items: 1200, lost: 3 }
+        assert.equal(
+            earlierSaid(many),
+            `${(1200).toLocaleString()} hidden photos and videos imported earlier are not in a Hidden folder.`,
+        )
+        assert.equal(
+            sortAsk(many),
+            `Move ${(1200).toLocaleString()} photos and videos (${(1500).toLocaleString()} files)?`,
+        )
+        assert.match(
+            lostSaid(many),
+            /^3 hidden files .* are left as they are\.$/,
+        )
+    })
+
+    test("a move says what it moved, and what stayed where it was", () => {
+        const moved = { files: 15, items: 12, failed: 0, name: "", reason: "" }
+        assert.equal(sortedSaid(moved), "Moved 12 photos and videos.")
+        assert.equal(
+            sortedSaid({ ...moved, files: 1, items: 1 }),
+            "Moved 1 photo or video.",
+        )
+
+        assert.equal(
+            sortedSaid({
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            }),
+            "Moved 11 photos and videos. IMG_4302.HEIC could not be moved and is where it was: cannot move the file: Permission denied (os error 13).",
+        )
+        assert.equal(
+            sortedSaid({
+                files: 0,
+                items: 0,
+                failed: 3,
+                name: "IMG_4302.HEIC",
+                reason: "its Hidden folder is on another disk, and files are only moved within one",
+            }),
+            "Nothing was moved. 3 files could not be moved and are where they were: its Hidden folder is on another disk, and files are only moved within one.",
+        )
+    })
+
     test("numbers are compared as numbers, part by part", () => {
         assert.ok(newer("0.3.0", "0.2.0"))
         assert.ok(newer("0.10.0", "0.9.2"))

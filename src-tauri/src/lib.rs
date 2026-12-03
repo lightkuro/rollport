@@ -1,6 +1,7 @@
 mod cli;
 mod library;
 mod phone;
+mod sort;
 mod state;
 
 use std::{
@@ -681,6 +682,61 @@ async fn set_hidden(hidden: Hidden, app: AppHandle) {
     write_settings(&app, changed).await
 }
 
+/// What there is to move, when asked from the Settings: the hidden photos
+/// this folder imported before it kept them apart. None when there is
+/// nothing to go by (`State::sortable`) or the folder would not say.
+#[tauri::command]
+async fn hidden_earlier(app: AppHandle) -> Option<sort::Earlier> {
+    let sorting = lock(&app).sortable()?;
+
+    let counted = tokio::time::timeout(
+        FOLDER_ANSWERS,
+        guarded(spawn_blocking(move || sort::count(&sorting))),
+    )
+    .await
+    .unwrap_or_else(|_| Err("the folder stopped responding".into()));
+
+    match counted {
+        Ok(earlier) => Some(earlier),
+        Err(reason) => {
+            note(&app, &format!("cannot look for hidden photos: {reason}"));
+            None
+        }
+    }
+}
+
+/// Move them to where the folder keeps hidden photos. Only ever when the
+/// button is pressed and its question answered. Not timed out: a move that
+/// has begun is let finish.
+#[tauri::command]
+async fn sort_hidden(app: AppHandle) -> Result<sort::Sorted, String> {
+    let sorting = lock(&app)
+        .sortable()
+        .ok_or("There is nothing to move right now.")?;
+    let path = sorting.path.clone();
+
+    let run = guarded(spawn_blocking(move || sort::run(&sorting))).await;
+
+    match run {
+        Ok((sorted, failed)) => {
+            let mut said = format!(
+                "moved {} files of hidden photos to the Hidden folder in {}",
+                sorted.files,
+                path.display()
+            );
+            for (name, reason) in &failed {
+                said.push_str(&format!("\n  left {name}: {reason}"));
+            }
+            note(&app, &said);
+            Ok(sorted)
+        }
+        Err(reason) => {
+            note(&app, &format!("cannot move hidden photos: {reason}"));
+            Err(reason)
+        }
+    }
+}
+
 /// Show or put away the Advanced tab of the Settings, and remember it.
 #[tauri::command]
 fn set_advanced(advanced: bool, app: AppHandle) {
@@ -1041,6 +1097,8 @@ pub fn run() {
             set_range,
             set_takes,
             set_hidden,
+            hidden_earlier,
+            sort_hidden,
             set_advanced,
             set_layout,
             rescan,

@@ -513,6 +513,9 @@ function demo() {
             },
             set_advanced: (args) =>
                 publish({ ...flow, advanced: args["advanced"] === true }),
+            // Nothing was imported before the demo began, so there is no
+            // hidden photo to move anywhere.
+            hidden_earlier: () => null,
             // As About in lib.rs. The page asks nobody for updates: with no
             // address, the Settings' button stays off.
             about: () => ({ commandLine: "rollport import", newest: "" }),

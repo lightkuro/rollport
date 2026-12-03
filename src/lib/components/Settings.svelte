@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { untrack } from "svelte"
     import { getVersion } from "@tauri-apps/api/app"
     import { invoke } from "@tauri-apps/api/core"
     import { Tabs, Tooltip } from "bits-ui"
@@ -11,12 +12,18 @@
         HIDDEN_FOLDER,
         LAYOUTS,
         count,
+        earlierSaid,
         hiddenPlace,
+        lostSaid,
         newer,
+        sortAsk,
+        sortedSaid,
         tell,
+        type Earlier,
         type Folder,
         type Hidden,
         type Roll,
+        type Sorted,
     } from "$lib/flow"
 
     // The Settings, reached from the Options: what is decided once and left
@@ -126,6 +133,73 @@
             ? "1 new photo or video on this iPhone is hidden."
             : `${count(roll.hidden)} new photos and videos on this iPhone are hidden.`
     })
+
+    // --- Hidden photos imported earlier
+
+    /// Hidden photos this folder imported before it kept them apart, as far
+    /// as Rust can tell: with the iPhone read and a folder that has a place
+    /// for them. Null when it cannot, and until it has answered.
+    let earlier = $state<Earlier | null>(null)
+
+    type Sort =
+        | { state: "idle" | "asked" | "moving" }
+        | { state: "moved"; sorted: Sorted }
+        | { state: "refused"; reason: string }
+
+    let sort = $state<Sort>({ state: "idle" })
+
+    /// Everything the count goes by: the folder, its answer, and what the
+    /// iPhone and the folder hold. Not the flow itself, which arrives several
+    /// times a second while a copy runs.
+    const counted = $derived(
+        [
+            folder.path,
+            folder.hidden,
+            roll ? [roll.all.files, roll.new.files, roll.undated] : "",
+        ].join("|"),
+    )
+
+    /// Only the last question's answer counts.
+    let asking = 0
+
+    function look() {
+        const mine = ++asking
+        invoke<Earlier | null>("hidden_earlier")
+            .then((answer) => {
+                if (mine === asking) earlier = answer
+            })
+            .catch((e) => console.error("hidden_earlier", e))
+    }
+
+    // Asked again whenever what it goes by changes. A question that was
+    // open is about a count that may no longer hold, so it is put away.
+    $effect(() => {
+        void counted
+        untrack(() => {
+            if (sort.state === "asked") sort = { state: "idle" }
+            look()
+        })
+    })
+
+    /// Move them. Only ever after the question was answered.
+    async function move() {
+        if (sort.state !== "asked") return
+        sort = { state: "moving" }
+
+        try {
+            sort = {
+                state: "moved",
+                sorted: await invoke<Sorted>("sort_hidden"),
+            }
+        } catch (e) {
+            sort = {
+                state: "refused",
+                reason: typeof e === "string" ? e : "the files would not move",
+            }
+        }
+
+        look()
+    }
 
     // --- Updates
 
@@ -246,8 +320,10 @@
                         Photos app. Rollport has always imported them like any
                         other. You can leave them on the iPhone, or have them
                         put in a folder named {HIDDEN_FOLDER}. This is for
-                        imports from now on: files already in the folder stay
-                        where they are. Saved with this folder, and a new folder
+                        imports from now on. Hidden photos imported earlier stay
+                        where they are, unless you have them moved: Rollport
+                        offers that here when the iPhone is connected and it
+                        finds some. Saved with this folder, and a new folder
                         starts with the same choice.
                     </Info>
                     <Menu
@@ -267,6 +343,73 @@
                 </div>
                 {#if found}
                     <p class={note}>{found}</p>
+                {/if}
+
+                {#if sort.state === "asked" && earlier && earlier.files > 0}
+                    <!-- The question, in place of the offer: what moves,
+                         where to, and what does not happen. -->
+                    <div
+                        class="px-4 pb-3 text-xs"
+                        role="group"
+                        aria-label="Move hidden photos imported earlier"
+                    >
+                        <p class="font-medium">{sortAsk(earlier)}</p>
+                        <p class="mt-1 text-pretty text-muted">
+                            They go where hidden photos are imported now, for
+                            example:
+                        </p>
+                        <p class="mt-1 font-mono break-all text-muted">
+                            {hiddenPlace(folder.hidden, folder.example)}
+                        </p>
+                        <p class="mt-1 text-pretty text-muted">
+                            They stay in this folder. Nothing is deleted, and
+                            nothing changes on the iPhone.
+                        </p>
+                        <div class="mt-2 flex justify-end gap-2">
+                            <button
+                                type="button"
+                                onclick={() => (sort = { state: "idle" })}
+                                {@attach first}
+                                class={small}
+                            >
+                                Cancel
+                            </button>
+                            <button type="button" onclick={move} class={small}>
+                                Move
+                            </button>
+                        </div>
+                    </div>
+                {:else if sort.state === "moving"}
+                    <p class={note} aria-live="polite">Moving…</p>
+                {:else}
+                    {#if sort.state === "moved"}
+                        <p class={note} aria-live="polite">
+                            {sortedSaid(sort.sorted)}
+                        </p>
+                    {:else if sort.state === "refused"}
+                        <p class={note} aria-live="polite">
+                            Nothing was moved: {sort.reason}
+                        </p>
+                    {/if}
+                    {#if earlier && earlier.files > 0}
+                        <div
+                            class="flex items-center gap-3 px-4 pb-3 text-xs text-muted"
+                        >
+                            <span class="text-pretty">
+                                {earlierSaid(earlier)}
+                            </span>
+                            <button
+                                type="button"
+                                onclick={() => (sort = { state: "asked" })}
+                                class="{small} ml-auto text-ink"
+                            >
+                                Move…
+                            </button>
+                        </div>
+                    {/if}
+                    {#if earlier && earlier.lost > 0}
+                        <p class={note}>{lostSaid(earlier)}</p>
+                    {/if}
                 {/if}
             </div>
 

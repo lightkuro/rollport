@@ -166,6 +166,65 @@ export function hiddenPlace(hidden: Hidden, example: string) {
     return example
 }
 
+/// Hidden photos the folder imported before it kept them apart (Earlier in
+/// sort.rs): the files there are to move, the photos and videos they make,
+/// and the files that are no longer under the names Rollport gave them.
+export type Earlier = { files: number; items: number; lost: number }
+
+/// What moving them did (Sorted in sort.rs): the first file that would not
+/// move is named, with what it said.
+export type Sorted = {
+    files: number
+    items: number
+    failed: number
+    name: string
+    reason: string
+}
+
+const photosAndVideos = (n: number) =>
+    n === 1 ? "1 photo or video" : `${count(n)} photos and videos`
+
+/// What the Settings say there is to move, or nothing.
+export function earlierSaid(earlier: Earlier) {
+    if (earlier.items === 0) return ""
+    return earlier.items === 1
+        ? `1 hidden photo or video imported earlier is not in a ${HIDDEN_FOLDER} folder.`
+        : `${count(earlier.items)} hidden photos and videos imported earlier are not in a ${HIDDEN_FOLDER} folder.`
+}
+
+/// The question before anything moves. Files are said when they are more
+/// than the photos: a Live Photo is two, and an edit is one of its own.
+export function sortAsk(earlier: Earlier) {
+    const files =
+        earlier.files === earlier.items
+            ? ""
+            : ` (${count(earlier.files)} files)`
+    return `Move ${photosAndVideos(earlier.items)}${files}?`
+}
+
+/// Files Rollport imported and cannot find again: it leaves them alone.
+export function lostSaid(earlier: Earlier) {
+    if (earlier.lost === 0) return ""
+    return earlier.lost === 1
+        ? "1 hidden file imported earlier is no longer under the name Rollport gave it, and is left as it is."
+        : `${count(earlier.lost)} hidden files imported earlier are no longer under the names Rollport gave them, and are left as they are.`
+}
+
+/// What a move did.
+export function sortedSaid(sorted: Sorted) {
+    const moved =
+        sorted.items === 0
+            ? "Nothing was moved."
+            : `Moved ${photosAndVideos(sorted.items)}.`
+    if (sorted.failed === 0) return moved
+
+    const left =
+        sorted.failed === 1
+            ? `${sorted.name || "1 file"} could not be moved and is where it was`
+            : `${count(sorted.failed)} files could not be moved and are where they were`
+    return `${moved} ${left}: ${sorted.reason}.`
+}
+
 /// Each kind of file, as Rust names it (Kind::name) and the window says it, in
 /// the order Options lists them.
 export const KINDS = [
