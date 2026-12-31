@@ -1137,7 +1137,7 @@ impl TimeLeft {
             self.sampled = (now, arrived);
         }
 
-        let fresh = (self.rate > 1.0).then(|| left as f64 / self.rate);
+        let fresh = (self.rate > 1.0).then_some(left as f64 / self.rate);
         self.quote = requote(self.quote, fresh, now);
         self.quote
             .map(|(left, at)| (left - (now - at)).max(0.0) as u64)
