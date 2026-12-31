@@ -4,13 +4,18 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 import {
+    earlierSaid,
+    hiddenPlace,
+    lostSaid,
+    sortAsk,
+    sortedSaid,
     EVERYTHING,
     QUIET,
-    hiddenPlace,
     named,
-    newer,
+    offer,
     prints,
     screen,
+    summary,
     when,
     duration,
     elapsed,
@@ -18,39 +23,18 @@ import {
     since,
     size,
     type Batch,
-    type Counts,
-    type Print,
-    type Kind,
     type Device,
+    type Takes,
+    type Need,
     type Flow,
     type Report,
     type Roll,
     type Screen,
     type Source,
 } from "./flow.ts"
+import { folder, iphone, kinds, listed, print, waiting } from "./fixtures.ts"
+import { SENT } from "./flow.sent.ts"
 
-const phone: Device = {
-    state: "ready",
-    udid: "00008110-000A",
-    name: "Anna’s iPhone",
-    version: "26.1",
-}
-const waiting = (need: "trust" | "unlock"): Source => ({
-    source: "listed",
-    devices: [{ state: "waiting", udid: phone.udid, need: { need } }],
-    chosen: { state: "waiting", udid: phone.udid, need: { need } },
-})
-const ready: Source = { source: "listed", devices: [phone], chosen: phone }
-const missing: Source = { source: "missing" }
-
-const kinds = (photos: number, videos = 0, liveVideos = 0): Counts => ({
-    photos,
-    livePhotos: 0,
-    liveVideos,
-    videos,
-    screenshots: 0,
-    screenRecordings: 0,
-})
 const batch = (files: number, bytes = files * 1e6): Batch => ({
     files,
     bytes,
@@ -59,39 +43,38 @@ const batch = (files: number, bytes = files * 1e6): Batch => ({
     items: files,
     newest: [],
 })
-const print = (path: string): Print => ({
-    path,
-    name: path.split("/").pop() ?? path,
-    kind: "photos",
-    edit: false,
-})
-const read = (fresh: number, bytes?: number, undated = false): Roll => ({
+const phone = iphone
+/// Another phone, ready while a report waits for the first.
+const work: Device = { ...iphone, udid: "00008030-000B", name: "Work iPhone" }
+const ready = listed(phone)
+const missing: Source = { source: "missing" }
+
+const read = (
+    fresh: number,
+    bytes?: number,
+    undated = false,
+    missed = 0,
+): Extract<Roll, { roll: "done" }> => ({
     roll: "done",
+    favoritesAvailable: !undated,
     all: batch(fresh + 100),
     new: batch(fresh, bytes),
     undated,
+    missed,
     counts: kinds(fresh),
     hidden: 0,
 })
-const reading = (failed: string | null = null): Roll => ({
+const reading = (
+    failed: Need | null = null,
+): Extract<Roll, { roll: "reading" }> => ({
     roll: "reading",
+    phase: "counting",
     seen: 0,
     latest: null,
     failed,
 })
 
-const known: Extract<Flow["folder"], { folder: "known" }> = {
-    folder: "known",
-    path: "~/Pictures/iPhone",
-    frozen: false,
-    lastImport: null,
-    free: 500e9,
-    network: false,
-    layout: "{name}",
-    example: "IMG_0001.HEIC",
-    takes: EVERYTHING,
-    hidden: "include",
-}
+const known = folder()
 
 const flow = (changes: Partial<Flow> = {}): Flow => ({
     ...QUIET,
@@ -111,6 +94,7 @@ const finished = (changes: Partial<Report> = {}): Flow["run"] =>
         end: "done",
         newest: [],
         udid: phone.udid,
+        name: phone.name,
         details: "",
         ...changes,
     }) as Flow["run"]
@@ -125,19 +109,49 @@ function done(of: Flow): Extract<Screen, { screen: "done" }> {
 describe("the report's button and the line under it", () => {
     const cases: [string, Flow, { next: string | null; after: string }][] = [
         [
+            "a reconnect with unread Photos cannot continue when Hidden album is off",
+            flow({
+                run: finished({ end: "unplugged" }),
+                roll: read(3, 300, true),
+            }),
+            { next: "rescan", after: "Cannot tell which photos are hidden." },
+        ],
+        [
+            "nothing left, but edits could not be read: look again first",
+            flow({ run: finished(), roll: read(0, 0, false, 2) }),
+            {
+                next: "rescan",
+                after: "Check again before you delete anything from the iPhone.",
+            },
+        ],
+        [
             "a stopped run waits for the count, with Continue shown",
             flow({ run: finished({ end: "stopped" }), roll: null }),
-            { next: "later", after: "Continue imports what is left." },
+            {
+                next: "counting",
+                after: "Scanning the camera roll…",
+            },
         ],
         [
             "a run that did all of it shows no button while it counts",
             flow({ run: finished(), roll: null }),
-            { next: "reading", after: "Looking through the camera roll…" },
+            { next: "reading", after: "Scanning the camera roll…" },
+        ],
+        [
+            "a stopped run shows which part of the scan is still running",
+            flow({
+                run: finished({ end: "stopped" }),
+                roll: { ...reading(), seen: 8837, phase: "reading-photos" },
+            }),
+            { next: "counting", after: "Reading photo details…" },
         ],
         [
             "files left: Continue",
             flow({ run: finished(), roll: read(3) }),
-            { next: "continue", after: "Continue imports what is left." },
+            {
+                next: "continue",
+                after: "Press Continue to import what is left.",
+            },
         ],
         [
             "a run that copied nothing starts again",
@@ -155,21 +169,24 @@ describe("the report's button and the line under it", () => {
         [
             "the cable came out and the phone is gone",
             flow({ run: finished({ end: "unplugged" }), source: missing }),
-            { next: "later", after: "Connect the iPhone again to continue." },
+            {
+                next: "later",
+                after: "Connect Anna’s iPhone again to continue.",
+            },
         ],
         [
             "the cable came out and another phone is there",
             flow({
                 run: finished({ end: "unplugged" }),
-                source: { source: "listed", devices: [phone], chosen: null },
+                source: { source: "listed", devices: [work], chosen: null },
             }),
-            { next: "later", after: "Connect the iPhone again to continue." },
+            { next: "later", after: "Connect Anna’s iPhone to continue, or" },
         ],
         [
             "back, but locked",
             flow({
                 run: finished({ end: "unplugged" }),
-                source: waiting("unlock"),
+                source: waiting({ need: "unlock" }),
             }),
             { next: "later", after: "Unlock the iPhone to continue." },
         ],
@@ -177,7 +194,7 @@ describe("the report's button and the line under it", () => {
             "back, but asking to be trusted",
             flow({
                 run: finished({ end: "stopped" }),
-                source: waiting("trust"),
+                source: waiting({ need: "trust" }),
             }),
             { next: "later", after: "Tap Trust on the iPhone to continue." },
         ],
@@ -185,7 +202,7 @@ describe("the report's button and the line under it", () => {
             "back, but its files cannot be read yet",
             flow({
                 run: finished({ end: "unplugged" }),
-                roll: reading("locked"),
+                roll: reading({ need: "unlock" }),
             }),
             { next: "later", after: "Unlock the iPhone to continue." },
         ],
@@ -197,24 +214,30 @@ describe("the report's button and the line under it", () => {
         [
             "a stopped run, its phone gone",
             flow({ run: finished({ end: "stopped" }), source: missing }),
-            { next: "later", after: "Connect the iPhone again to continue." },
+            {
+                next: "later",
+                after: "Connect Anna’s iPhone again to continue.",
+            },
         ],
         [
             "a run that did all of it, back but its files cannot be read yet",
-            flow({ run: finished(), roll: reading("locked") }),
+            flow({ run: finished(), roll: reading({ need: "unlock" }) }),
             { next: null, after: "Unlock the iPhone to look for new photos." },
         ],
         [
             "a camera roll that fails for another reason is not a lock",
-            flow({ run: finished(), roll: reading("timed out") }),
+            flow({
+                run: finished(),
+                roll: reading({ need: "failed", reason: "timed out" }),
+            }),
             {
                 next: null,
-                after: "Cannot read the camera roll. Rollport keeps trying.",
+                after: "Rollport cannot read the camera roll yet and keeps trying.",
             },
         ],
         [
             "a run that did all of it needs nothing from a locked phone",
-            flow({ run: finished(), source: waiting("unlock") }),
+            flow({ run: finished(), source: waiting({ need: "unlock" }) }),
             { next: null, after: "You can unplug the iPhone." },
         ],
     ]
@@ -227,6 +250,38 @@ describe("the report's button and the line under it", () => {
 })
 
 describe("the report's title, badge and words", () => {
+    test("a successful run separates the transfer figures from the reassurance", () => {
+        const shown = done(
+            flow({ run: finished(), source: missing, roll: null }),
+        )
+        assert.equal(shown.title, "Imported 140")
+        assert.equal(
+            shown.detail,
+            "998\u00a0MB in 2 minutes.\nNothing was deleted from the iPhone.",
+        )
+        assert.equal(shown.badge, "done")
+    })
+
+    test("matching files on disk say nothing about the rest of the phone", () => {
+        const shown = done(flow({ run: finished({ imported: 0, bytes: 0 }) }))
+        assert.equal(shown.title, "Nothing copied")
+        assert.match(shown.detail, /matching copies in this folder/)
+        assert.equal(shown.badge, "done")
+    })
+
+    test("a read failure takes priority over general iCloud advice", () => {
+        const shown = done(
+            flow({ run: finished(), roll: read(0, 0, false, 2) }),
+        )
+        assert.equal(shown.badge, "trouble")
+        assert.match(
+            shown.detail,
+            /2 edits or iCloud originals could not be read/,
+        )
+        assert.doesNotMatch(shown.detail, /stored only/)
+        assert.match(shown.after, /Check again/)
+    })
+
     test("a stop that also lost files carries the trouble badge", () => {
         const shown = done(
             flow({
@@ -242,6 +297,23 @@ describe("the report's title, badge and words", () => {
         )
         assert.equal(shown.title, "Stopped after 140")
         assert.equal(shown.badge, "trouble")
+    })
+
+    test("a report waiting for its phone offers another that is ready", () => {
+        const shown = done(
+            flow({
+                run: finished({ end: "unplugged" }),
+                source: { source: "listed", devices: [work], chosen: null },
+            }),
+        )
+        assert.deepEqual(shown.other, { udid: work.udid, name: "Work iPhone" })
+    })
+
+    test("a report offers no phone while its own is away", () => {
+        const shown = done(
+            flow({ run: finished({ end: "unplugged" }), source: missing }),
+        )
+        assert.equal(shown.other, null)
     })
 
     test("a full disk before the first file", () => {
@@ -318,11 +390,7 @@ describe("the report's title, badge and words", () => {
     test("another import in the folder is a wait, not a failure", () => {
         const shown = done(
             flow({
-                run: finished({
-                    end: "failed",
-                    imported: 0,
-                    reason: "Another import is writing into this folder. Import again once it is done.",
-                }),
+                run: finished({ end: "busy", imported: 0 }),
             }),
         )
         assert.equal(shown.title, "Another import is running")
@@ -334,7 +402,7 @@ describe("the report's title, badge and words", () => {
         const shown = done(
             flow({
                 run: finished({ end: "unplugged" }),
-                roll: reading("locked"),
+                roll: reading({ need: "unlock" }),
             }),
         )
         assert.doesNotMatch(shown.detail, /Counting/)
@@ -442,10 +510,19 @@ describe("the prints", () => {
                 bytes: 1,
                 totalBytes: 3,
                 eta: null,
-                latest: "/DCIM/landed.HEIC",
+                latest: {
+                    path: "/DCIM/landed.MOV",
+                    name: "landed.MOV",
+                    kind: "videos",
+                    edit: false,
+                },
             },
         })
-        assert.equal(prints(of, screen(of)).latest, at("/DCIM/landed.HEIC"))
+        assert.deepEqual(prints(of, screen(of)).latest, {
+            key: at("/DCIM/landed.MOV"),
+            name: "landed.MOV",
+            kind: "videos",
+        })
     })
 })
 
@@ -460,7 +537,7 @@ describe("the date ranges in words", () => {
 describe("the media types in words", () => {
     test("short enough for one line", () => {
         assert.equal(named(EVERYTHING), "All media")
-        const without = (...off: Kind[]) =>
+        const without = (...off: Takes) =>
             named(EVERYTHING.filter((kind) => !off.includes(kind)))
         assert.equal(without("liveVideos"), "No Live Photo videos")
         // Without the Live Photos, their videos are not a kind of their own.
@@ -470,11 +547,103 @@ describe("the media types in words", () => {
     })
 })
 
+describe("Only favorites", () => {
+    test("the active filter comes before a date range that may be cut off", () => {
+        assert.equal(
+            summary({ range: "everything" }, EVERYTHING, true),
+            "Only favorites, any date, all media",
+        )
+        const range = { range: "last", days: 7 } as const
+        assert.equal(
+            summary(range, EVERYTHING, true),
+            "Only favorites, last 7 days, all media",
+        )
+        assert.equal(
+            summary(range, EVERYTHING, false),
+            "Last 7 days, all media",
+        )
+    })
+
+    test("calendar dates keep their local capitalization after Favorites", () => {
+        const range = {
+            range: "between",
+            from: "2025-03-01",
+            to: "2025-04-15",
+        } as const
+        assert.equal(
+            summary(range, EVERYTHING, true),
+            `Only favorites, ${when(range)}, all media`,
+        )
+    })
+
+    test("an empty selection explains that it only counted favorites", () => {
+        const roll = { ...read(0), all: batch(0) }
+        const shown = screen(flow({ favoritesOnly: true, roll }))
+        assert.ok(shown.screen === "current")
+        assert.match(shown.detail, /No favorites/)
+    })
+
+    test("unreadable favorites block a filtered import and a false Up to date", () => {
+        for (const fresh of [0, 3]) {
+            const roll = { ...read(fresh), favoritesAvailable: false }
+            const shown = screen(flow({ favoritesOnly: true, roll }))
+            assert.ok(shown.screen === "prompt")
+            assert.equal(shown.said.title, "Cannot read Favorites")
+            assert.equal(shown.said.again, true)
+            assert.equal(
+                screen(flow({ roll })).screen,
+                fresh ? "ready" : "current",
+            )
+        }
+    })
+
+    test("Continue waits for favorite marks even when Hidden is on", () => {
+        const shown = done(
+            flow({
+                favoritesOnly: true,
+                folder: folder({ takes: [...EVERYTHING, "hidden"] }),
+                roll: read(0, 0, true),
+                run: finished({ end: "unplugged" }),
+            }),
+        )
+        assert.equal(shown.next, "rescan")
+        assert.equal(shown.after, "Cannot read Favorites.")
+    })
+
+    test("a rescan without favorite marks cannot say how many are left", () => {
+        for (const end of ["unplugged", "stopped"] as const) {
+            const shown = done(
+                flow({
+                    favoritesOnly: true,
+                    roll: { ...read(0), favoritesAvailable: false },
+                    run: finished({ end }),
+                }),
+            )
+            assert.equal(shown.next, "rescan")
+            assert.equal(shown.after, "Cannot read Favorites.")
+            assert.doesNotMatch(shown.detail, /No new items|left to import/)
+        }
+    })
+})
+
 describe("which screen wins", () => {
+    test("scan phases change while the count and hidden previews stay put", () => {
+        for (const phase of [
+            "counting",
+            "reading-photos",
+            "checking-edits",
+        ] as const) {
+            const of = flow({ roll: { ...reading(), phase, seen: 8800 } })
+            const shown = screen(of)
+            assert.deepEqual(shown, { screen: "counting", phase, found: 8800 })
+            assert.equal(prints(of, shown).latest, null)
+        }
+    })
+
     test("a copy outranks the cable", () => {
         const shown = screen(
             flow({
-                source: waiting("unlock"),
+                source: waiting({ need: "unlock" }),
                 run: {
                     run: "copying",
                     done: 1,
@@ -497,12 +666,14 @@ describe("which screen wins", () => {
     })
 
     test("a phone that waits is asked for before its camera roll", () => {
-        const shown = screen(flow({ source: waiting("trust"), roll: null }))
+        const shown = screen(
+            flow({ source: waiting({ need: "trust" }), roll: null }),
+        )
         assert.equal(shown.screen, "prompt")
     })
 
     test("a camera roll that cannot be read asks for the phone unlocked", () => {
-        const shown = screen(flow({ roll: reading("the iPhone is locked") }))
+        const shown = screen(flow({ roll: reading({ need: "unlock" }) }))
         assert.ok(shown.screen === "prompt")
         assert.equal(shown.said.title, "Unlock the iPhone")
         assert.equal(shown.said.art, "lock")
@@ -510,7 +681,12 @@ describe("which screen wins", () => {
 
     test("a camera roll that will not open for another reason is a failure", () => {
         const shown = screen(
-            flow({ roll: reading("AFC refused the connection") }),
+            flow({
+                roll: reading({
+                    need: "failed",
+                    reason: "AFC refused the connection",
+                }),
+            }),
         )
         assert.ok(shown.screen === "prompt")
         assert.equal(shown.said.title, "Cannot read the camera roll")
@@ -529,114 +705,100 @@ describe("which screen wins", () => {
             }),
         )
         assert.ok(shown.screen === "ready")
-        assert.equal(shown.warning?.tone, "short")
+        assert.equal(shown.warning?.tone, "space")
     })
 
     test("undated files are said before a network drive", () => {
         const shown = screen(
             flow({
                 roll: read(3, undefined, true),
-                folder: { ...known, network: true },
+                folder: {
+                    ...known,
+                    network: true,
+                    takes: [...EVERYTHING, "hidden"],
+                },
             }),
         )
         assert.ok(shown.screen === "ready")
-        assert.match(shown.warning?.text ?? "", /dates from Photos/)
+        assert.match(shown.warning?.text ?? "", /could not read Photos/)
     })
 
-    // Which photos are hidden is only in Photos' record: a folder that does
-    // anything else than take them with the rest takes nothing without it.
-    test("with hidden photos kept apart, an unread record refuses the import", () => {
-        for (const hidden of ["skip", "folder", "inside"] as const) {
-            const shown = screen(
-                flow({
-                    roll: read(3, undefined, true),
-                    folder: { ...known, hidden, free: 0 },
-                }),
-            )
-            assert.ok(shown.screen === "ready")
-            // Said before the full disk: there is no import to stop.
-            assert.equal(shown.warning?.tone, "stop", hidden)
-            assert.match(shown.warning?.text ?? "", /which photos are hidden/)
-        }
-    })
-
-    test("hidden photos taken with the rest: an unread record is only a note", () => {
+    test("without Photos, a folder that leaves hidden photos does not import", () => {
         const shown = screen(flow({ roll: read(3, undefined, true) }))
-        assert.ok(shown.screen === "ready")
-        assert.equal(shown.warning?.tone, "note")
+        assert.ok(shown.screen === "prompt")
+        assert.match(shown.said.title, /hidden/)
     })
 
-    test("a report does not offer to continue an import that would be refused", () => {
+    test("nothing new, but Photos unread: never Up to date", () => {
         const shown = screen(
             flow({
-                run: finished({ end: "stopped" }),
-                roll: read(3, undefined, true),
-                folder: { ...known, hidden: "skip" },
+                roll: read(0, 0, true),
+                folder: { ...known, takes: ["screenshots", "hidden"] },
             }),
         )
-        assert.ok(shown.screen === "done")
-        assert.equal(shown.next, "rescan")
-        assert.match(shown.after, /which photos are hidden/)
+        assert.ok(shown.screen === "prompt")
+        assert.equal(shown.said.title, "Cannot tell if everything is here")
+        assert.equal(shown.said.again, true)
+    })
 
-        const usual = screen(
-            flow({ run: finished({ end: "stopped" }), roll: read(3) }),
+    test("nothing new, but edits unread: never Up to date", () => {
+        const shown = screen(flow({ roll: read(0, 0, false, 1) }))
+        assert.ok(shown.screen === "prompt")
+        assert.match(shown.said.detail, /^1 edit or iCloud original could not/)
+    })
+
+    test("edits that could not be read are said under Import", () => {
+        const shown = screen(flow({ roll: read(3, undefined, false, 2) }))
+        assert.ok(shown.screen === "ready")
+        assert.equal(
+            shown.warning?.text,
+            "2 edits or iCloud originals could not be read.",
         )
-        assert.ok(usual.screen === "done")
-        assert.equal(usual.next, "continue")
+        assert.equal(shown.warning?.again, true)
     })
 
     test("nothing new and never imported: no last import is named", () => {
         const shown = screen(flow({ roll: read(0) }))
         assert.ok(shown.screen === "current")
-        assert.doesNotMatch(shown.detail, /Last import/)
+        assert.doesNotMatch(shown.detail, /The last import/)
+    })
+
+    test("Up to date describes the history, even if a copy was moved", () => {
+        const shown = screen(
+            flow({ folder: folder({ lastImport: Date.now() / 1000 }) }),
+        )
+        assert.ok(shown.screen === "current")
+        assert.equal(
+            shown.detail,
+            "All 100 matches are in this folder’s import history.\nThe last import was today.",
+        )
+    })
+
+    test("an empty selection does not mean an empty phone", () => {
+        const roll = read(0)
+        assert.ok(roll.roll === "done")
+        roll.all = batch(0)
+        const shown = screen(
+            flow({
+                folder: folder({ takes: ["videos"] }),
+                range: { range: "last", days: 7 },
+                roll,
+            }),
+        )
+        assert.ok(shown.screen === "current")
+        assert.match(shown.detail, /no matches.*dates and media types/)
+        assert.doesNotMatch(shown.detail, /iCloud/)
     })
 
     test("no folder yet: the phone's need comes first", () => {
         const shown = screen(
             flow({
-                source: waiting("trust"),
+                source: waiting({ need: "trust" }),
                 folder: { folder: "unset", suggested: null },
             }),
         )
         assert.ok(shown.screen === "setup")
         assert.equal(shown.said.title, "Tap Trust on the iPhone")
-    })
-})
-
-describe("where a hidden photo goes", () => {
-    test("as Rust places it (Hidden::places)", () => {
-        const month = "2026/09/IMG_0001.HEIC"
-        assert.equal(hiddenPlace("include", month), month)
-        assert.equal(hiddenPlace("skip", month), month)
-        assert.equal(hiddenPlace("folder", month), `Hidden/${month}`)
-        assert.equal(
-            hiddenPlace("inside", month),
-            "2026/09/Hidden/IMG_0001.HEIC",
-        )
-
-        // A naming that makes no folders has one place to put them.
-        const flat = "2026-09-02_15-04-11_IMG_0001.HEIC"
-        assert.equal(hiddenPlace("folder", flat), `Hidden/${flat}`)
-        assert.equal(hiddenPlace("inside", flat), `Hidden/${flat}`)
-    })
-})
-
-describe("which version is newer", () => {
-    test("numbers are compared as numbers, part by part", () => {
-        assert.ok(newer("0.3.0", "0.2.0"))
-        assert.ok(newer("0.10.0", "0.9.2"))
-        assert.ok(newer("1.0", "0.9.9"))
-        assert.ok(newer("0.2.1", "0.2"))
-        assert.ok(!newer("0.2.0", "0.2.0"))
-        assert.ok(!newer("0.2", "0.2.0"))
-        assert.ok(!newer("0.1.9", "0.2.0"))
-    })
-
-    test("what is not a version is not newer", () => {
-        assert.ok(!newer("", "0.2.0"))
-        assert.ok(!newer("latest", "0.2.0"))
-        // A pre-release of the same numbers is not past them.
-        assert.ok(!newer("0.2.0-beta", "0.2.0"))
     })
 })
 
@@ -716,13 +878,16 @@ describe("a folder's path, from whole to shortest", () => {
         )
     })
 
-    test("the home folder is ~", () => {
-        assert.deepEqual(places("/Users/anna/Pictures/iPhone"), [
+    test("the home folder is ~, as Rust sends it, and no other is", () => {
+        assert.deepEqual(places("~/Pictures/iPhone"), [
             "~/Pictures/iPhone",
             "~/…/iPhone",
             "…/iPhone",
         ])
-        assert.deepEqual(places("/home/anna"), ["~"])
+        assert.equal(
+            places("/Users/Shared/Photos/iPhone")[0],
+            "/Users/Shared/Photos/iPhone",
+        )
     })
 
     test("a Linux drive is its name", () => {
@@ -741,5 +906,271 @@ describe("a folder's path, from whole to shortest", () => {
             "D:\\…\\iPhone",
             "…\\iPhone",
         ])
+    })
+})
+
+describe("the newer Rollport in the settings menu", () => {
+    const at = (newer: Parameters<typeof offer>[0]) => offer(newer)
+
+    test("an offer installs, and a download can be cancelled", () => {
+        assert.equal(at({ version: "0.3.1", stage: "offered" }).act, "install")
+        const downloading = at({
+            version: "0.3.1",
+            stage: "downloading",
+            got: 5_000_000,
+            total: 10_000_000,
+        })
+        assert.equal(downloading.act, "cancel")
+        assert.equal(downloading.sub, "5.0\u00A0MB of 10\u00A0MB")
+        assert.equal(
+            at({ version: "0.3.1", stage: "downloading", got: 0, total: null })
+                .sub,
+            "0\u00A0B so far",
+        )
+    })
+
+    test("an install under way takes no click", () => {
+        assert.equal(at({ version: "0.3.1", stage: "installing" }).act, null)
+    })
+
+    test("a failure is said as one, and only a failure", () => {
+        const retry = at({
+            version: "0.3.1",
+            stage: "retry",
+            reason: "No connection",
+        })
+        assert.deepEqual(
+            [retry.failed, retry.sub, retry.act],
+            [true, "No connection", "install"],
+        )
+        const portable = at({ version: "0.3.1", stage: "manual", reason: null })
+        assert.deepEqual(
+            [portable.failed, portable.sub, portable.act],
+            [false, "Download it from the website", "website"],
+        )
+        assert.equal(
+            at({
+                version: "0.3.1",
+                stage: "manual",
+                reason: "Could not install",
+            }).failed,
+            true,
+        )
+    })
+})
+
+describe("a folder being opened", () => {
+    test("names the folder it opens", () => {
+        const shown = screen(
+            flow({ folder: { folder: "opening", path: "~/Pictures/iPhone" } }),
+        )
+        assert.equal(shown.screen, "setup")
+        assert.equal(
+            shown.screen === "setup" && shown.said.title,
+            "Opening ~/Pictures/iPhone",
+        )
+    })
+})
+
+describe("an update that installs", () => {
+    const installing: Flow["updates"] = {
+        check: true,
+        newer: { version: "9.9.9", stage: "installing" },
+    }
+
+    test("holds Import on the ready screen, and says why", () => {
+        const shown = screen(flow({ roll: read(3), updates: installing }))
+        assert.equal(shown.screen === "ready" && shown.blocked, true)
+        assert.match(
+            (shown.screen === "ready" && shown.warning?.text) || "",
+            /updating/,
+        )
+    })
+
+    test("holds Check again on a report, Up to date and the hidden prompt", () => {
+        const report = screen(
+            flow({ run: finished(), roll: read(0), updates: installing }),
+        )
+        assert.equal(report.screen === "done" && report.next, null)
+        const current = screen(flow({ roll: read(0), updates: installing }))
+        assert.equal(current.screen === "current" && current.blocked, true)
+        const hidden = screen(
+            flow({ roll: read(3, undefined, true), updates: installing }),
+        )
+        assert.equal(hidden.screen === "prompt" && hidden.said.again, undefined)
+    })
+
+    test("holds Continue on a report", () => {
+        const shown = screen(
+            flow({
+                run: finished({ end: "stopped" }),
+                roll: read(3),
+                updates: installing,
+            }),
+        )
+        assert.equal(shown.screen === "done" && shown.next, "later")
+    })
+})
+
+test("a short disk with Photos unread says both, and offers Check again", () => {
+    const shown = screen(
+        flow({
+            folder: folder({ free: 1e6, takes: [...EVERYTHING, "hidden"] }),
+            roll: read(3, 3e9, true),
+        }),
+    )
+    assert.ok(shown.screen === "ready" && shown.warning)
+    assert.equal(shown.warning.tone, "space")
+    assert.match(shown.warning.text, /Free up .* dates may be off/)
+    assert.equal(shown.warning.again, true)
+})
+
+test("a report that went wrong links to the question about it", () => {
+    const section = (run: Flow["run"]) => {
+        const shown = screen(flow({ run, roll: read(3) }))
+        return shown.screen === "done" ? shown.links[0]?.section : "no report"
+    }
+    assert.equal(
+        section(finished({ end: "failed", reason: "x" } as Partial<Report>)),
+        "not-copied",
+    )
+    assert.equal(
+        section(
+            finished({
+                trouble: { failed: 1, name: "IMG_1.HEIC", reason: "x" },
+            }),
+        ),
+        "not-copied",
+    )
+    assert.equal(section(finished({ end: "busy" })), "folder-busy")
+    assert.equal(section(finished({ end: "full" })), "not-enough-space")
+    assert.equal(section(finished()), undefined)
+})
+
+describe("the report's button word", () => {
+    test("Import after a run that copied nothing, Continue after one that did", () => {
+        const word = (imported: number) => {
+            const shown = screen(
+                flow({
+                    run: finished({ end: "stopped", imported }),
+                    roll: read(3),
+                }),
+            )
+            return shown.screen === "done" && shown.button
+        }
+        assert.equal(word(0), "Import")
+        assert.equal(word(5), "Continue")
+    })
+})
+
+describe("what Rust really sends", () => {
+    test("every sample has a screen, and every screen is reached", () => {
+        const shown = new Set(SENT.map((flow) => screen(flow).screen))
+        for (const name of [
+            "setup",
+            "prompt",
+            "counting",
+            "current",
+            "ready",
+            "importing",
+            "done",
+        ])
+            assert.ok(shown.has(name as Screen["screen"]), name)
+    })
+})
+
+describe("hidden photos kept apart", () => {
+    test("each answer says where a hidden photo goes, as Rust places it", () => {
+        const month = "2026/09/IMG_0001.HEIC"
+        assert.equal(hiddenPlace("with", month), month)
+        assert.equal(hiddenPlace("folder", month), `Hidden/${month}`)
+        assert.equal(
+            hiddenPlace("inside", month),
+            "2026/09/Hidden/IMG_0001.HEIC",
+        )
+        assert.equal(hiddenPlace("inside", "IMG_1.HEIC"), "Hidden/IMG_1.HEIC")
+    })
+
+    test("nothing is offered while nobody knows which photos are hidden", () => {
+        const now = (hiddenPlace: "with" | "folder") => {
+            const sample = SENT.find(
+                (flow) =>
+                    flow.roll?.roll === "done" &&
+                    flow.roll.undated &&
+                    flow.folder.folder === "known" &&
+                    (flow.folder.takes as Takes).includes("hidden"),
+            ) as Flow
+            assert.ok(sample.folder.folder === "known")
+            return screen({
+                ...sample,
+                folder: { ...sample.folder, hiddenPlace },
+            })
+        }
+        assert.equal(now("with").screen, "ready")
+        const asked = now("folder")
+        assert.ok(asked.screen === "prompt")
+        assert.equal(asked.said.title, "Cannot tell which photos are hidden")
+        assert.match(asked.said.detail, /With the rest/)
+        assert.equal(asked.said.again, true)
+    })
+
+    test("hidden photos imported earlier are counted as photos, and asked about with their files", () => {
+        const none = { files: 0, items: 0, lost: 0 }
+        assert.equal(earlierSaid(none), "")
+        assert.equal(lostSaid(none), "")
+
+        const one = { files: 1, items: 1, lost: 1 }
+        assert.equal(
+            earlierSaid(one),
+            "1 hidden photo or video imported earlier is not where they go now.",
+        )
+        // One file for one photo needs no second number.
+        assert.equal(sortAsk(one), "Move 1 photo or video?")
+        assert.match(lostSaid(one), /^1 hidden file .* is left as it is\.$/)
+
+        // A Live Photo is two files, and an edit one of its own.
+        const many = { files: 1500, items: 1200, lost: 3 }
+        assert.equal(
+            earlierSaid(many),
+            `${(1200).toLocaleString()} hidden photos and videos imported earlier are not where they go now.`,
+        )
+        assert.equal(
+            sortAsk(many),
+            `Move ${(1200).toLocaleString()} photos and videos (${(1500).toLocaleString()} files)?`,
+        )
+        assert.match(
+            lostSaid(many),
+            /^3 hidden files .* are left as they are\.$/,
+        )
+    })
+
+    test("a move says what it moved, and what stayed where it was", () => {
+        const moved = { files: 15, items: 12, failed: 0, name: "", reason: "" }
+        assert.equal(sortedSaid(moved), "Moved 12 photos and videos.")
+        assert.equal(
+            sortedSaid({ ...moved, files: 1, items: 1 }),
+            "Moved 1 photo or video.",
+        )
+
+        assert.equal(
+            sortedSaid({
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            }),
+            "Moved 11 photos and videos. IMG_4302.HEIC could not be moved and is where it was: cannot move the file: Permission denied (os error 13).",
+        )
+        assert.equal(
+            sortedSaid({
+                files: 0,
+                items: 0,
+                failed: 3,
+                name: "IMG_4302.HEIC",
+                reason: "its Hidden folder is on another disk, and files are only moved within one",
+            }),
+            "Nothing was moved. 3 files could not be moved and are where they were: its Hidden folder is on another disk, and files are only moved within one.",
+        )
     })
 })

@@ -1,20 +1,38 @@
 # Builds Rollport for every system. CI calls it after the checks pass, when a
-# version tag is pushed (git tag v0.2.0 && git push origin v0.2.0), and it puts
+# version tag is pushed (git tag v0.3.0 && git push origin v0.3.0), and it puts
 # the files on a draft release of that tag. Publish the draft by hand once the
-# files are checked.
+# files, checksums and build attestations are checked.
 # The files are named without the version (Rollport.dmg, Rollport-setup.exe),
 # so https://github.com/artificiadrian/rollport/releases/latest/download/<file>
 # always gives the newest release's file, and the site links to that.
+# Each build is also signed for the updater, with the key and its password in
+# the TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# secrets of the "signing" environment, and tauri-action writes latest.json,
+# which the app reads from the newest release as it opens. That environment
+# needs the owner's approval, set on GitHub, so no pushed change to this file
+# can reach the key without them; the three builds wait on it together.
+# Each build adds its system to latest.json as it ends. Two that end within the
+# same seconds can drop one; the last job checks for that, and a missing
+# system is fixed by running its build again.
 name: Release
 
 on:
   workflow_call:
 
+# Actions are pinned to a commit, since the build job holds the signing key
+# and a moved tag would run whatever it now points to. Nothing comes from a
+# cache either: a poisoned cache would be built into a signed release.
 jobs:
   build:
     name: Build for ${{ matrix.system }}
+    # The signing key and its password are secrets of this environment, which
+    # only v* tags may use and which waits for the owner's approval. They
+    # reach this called workflow only because ci.yml passes secrets on.
+    environment: signing
     permissions:
+      attestations: write
       contents: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -26,8 +44,8 @@ jobs:
             names: "[name][setup][ext]"
           # The setup .exe only: the MSI did not install in the first test.
           # The same build also gives Rollport.exe, which runs without being
-          # installed ([setup] is empty for it). It carries the installer's
-          # bundle type, which only Tauri's updater reads; Rollport has none.
+          # installed ([setup] is empty for it). It has no uninstall.exe beside
+          # it, so the app offers it the download page, not an update.
           # The name is written out: [name] is "binary" for the plain program.
           - system: Windows
             platform: windows-latest
@@ -41,25 +59,26 @@ jobs:
             names: "[name][setup][ext]"
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
-          cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      # Never saved: a tag's cache is one no later tag can read, and in the
-      # 10 GB a repository gets it would push out main's.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          save-if: false
+      # rustup comes with every runner, so no third-party action runs here.
+      # The Mac build is universal: both of its targets.
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
 
       - name: Linux libraries
         if: matrix.platform == 'ubuntu-22.04'
@@ -69,24 +88,87 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - uses: tauri-apps/tauri-action@v1
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # The pushed tag, so the files land on its release even if the
-          # version in tauri.conf.json was not raised to match.
+          # version in tauri.conf.json was not raised to match; the check job
+          # then fails, since the app would offer itself as that version.
           tagName: ${{ github.ref_name }}
           releaseName: Rollport ${{ github.ref_name }}
-          releaseBody: Download the file for your system below. The builds are not signed yet; see the README for how to open them.
+          releaseBody: |
+            Download the file for your system below. Windows code signing and macOS notarization are still pending. See the README for how to open the app.
+
+            Compare the download's SHA-256 checksum with its entry in `SHA256SUMS.txt`. To verify where the file was built, run `gh attestation verify FILE --repo lightkuro/rollport` with the GitHub CLI and replace `FILE` with the name of the download.
           releaseDraft: true
           args: ${{ matrix.args }}
           releaseAssetNamePattern: ${{ matrix.names }}
           uploadPlainBinary: ${{ matrix.plain || false }}
 
-      # tauri-action always uploads the Mac app as Rollport.app.tar.gz too, for
-      # an updater Rollport does not have, and has no input to stop it.
-      - name: Remove the .app archive
-        if: matrix.system == 'macOS'
+      - name: Find downloads to attest
+        id: downloads
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete-asset "${{ github.ref_name }}" Rollport.app.tar.gz --yes --repo "${{ github.repository }}"
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from "node:fs"
+
+          const downloads = JSON.parse(process.env.ARTIFACT_PATHS)
+              .filter((path) => /\.(dmg|exe|AppImage|deb|rpm)$/.test(path))
+              .map((path) => path.replaceAll("\\", "/"))
+          if (!downloads.length) throw new Error("No downloads to attest")
+          appendFileSync(process.env.GITHUB_OUTPUT,
+              "paths<<PATHS\n" + downloads.join("\n") + "\nPATHS\n")
+          JS
+
+      - name: Attest the downloads from this build
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.downloads.outputs.paths }}
+
+  # Fails if a system is missing from latest.json, which two builds ending
+  # at once can cause, or if its version is not the tag's, which means
+  # tauri.conf.json was not raised. Run the missing build again, or raise the
+  # version and tag again. Attach checksums only after every download verifies.
+  check:
+    name: Check the release and attach checksums
+    needs: build
+    runs-on: ubuntu-latest
+    # Only a token that may write can see a draft release.
+    permissions:
+      attestations: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - run: |
+          gh release download "$TAG" --pattern latest.json --output latest.json
+          jq -e '.platforms | has("darwin-aarch64") and has("darwin-x86_64")
+            and has("windows-x86_64") and has("linux-x86_64")' latest.json ||
+            { echo "::error::latest.json is missing a system. Run its build again."; exit 1; }
+          # Tags are v0.3.2; the manifest's version may or may not carry the v.
+          jq -e --arg tag "${TAG#v}" '(.version | ltrimstr("v")) == $tag' latest.json ||
+            { echo "::error::latest.json says version $(jq -r .version latest.json), but the tag is $TAG. Raise the version in tauri.conf.json and package.json to match, then tag again."; exit 1; }
+
+      - name: Verify the release downloads and write SHA-256 checksums
+        shell: bash
+        run: |
+          files=(Rollport-setup.exe Rollport.exe Rollport.dmg Rollport.AppImage Rollport.deb Rollport.rpm)
+          mkdir downloads
+          cd downloads
+          for file in "${files[@]}"; do
+            gh release download "$TAG" --pattern "$file"
+            gh attestation verify "$file" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$TAG"
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release view "$TAG" --json isDraft --jq '.isDraft' | grep -qx true
+          gh release upload "$TAG" SHA256SUMS.txt --clobber

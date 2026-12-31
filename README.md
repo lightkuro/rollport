@@ -5,10 +5,10 @@
   </picture>
 </p>
 
-<h1 align="center">Rollport</h1>
+<h1 align="center">Rollport — Free, Open-Source iPhone Photo Importer</h1>
 
 <p align="center">
-  Copy new photos and videos from your iPhone to a folder on your computer, over USB.<br>
+  Transfer original photos, videos and Live Photos from your iPhone over USB without iCloud. Rollport runs on Windows, macOS and Linux.<br>
   Nothing on the phone is deleted.
 </p>
 
@@ -18,6 +18,8 @@
   <a href="https://artificiadrian.github.io/rollport/download">Download</a>
   &nbsp;&nbsp;
   <a href="https://artificiadrian.github.io/rollport/help">Help</a>
+  &nbsp;&nbsp;
+  <a href="https://artificiadrian.github.io/rollport/privacy">Privacy</a>
 </p>
 
 <p align="center">
@@ -29,19 +31,38 @@
 
 ## Features
 
-- Copies only new photos and videos, even after you delete or move old ones
-- Original files: HEIC, ProRAW, Live Photos, video, GIFs and camera RAW, never converted
-- Sorted by date: dated file names, year and month folders, or a pattern of your own
-- Choose a date range, and which kinds to import: photos, Live Photos and their videos, videos, screenshots, screen recordings
-- Photos edited on the iPhone come with their edit beside the original
-- Photos in the Hidden album: imported like any other, left on the iPhone, or put in a `Hidden` folder, as you choose in Settings
-- Stop at any time and continue later; unplugging during an import loses nothing
-- Remembers each iPhone's folder; drop a folder on the window to switch
-- Keyboard: <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> imports, <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>.</kbd> stops,
-  <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>+</kbd>/<kbd>−</kbd>/<kbd>0</kbd> zooms, <kbd>⌘</kbd><kbd>?</kbd> or <kbd>F1</kbd> opens help
-- Import without the window, from a script or a scheduled task: `rollport import`
-- Windows, macOS and Linux
-- Free and open source, no account, works offline: it only goes online when you press Check for updates
+- Rollport copies only the photos and videos it has not copied before, even
+  after you delete or move files in the folder.
+- Rollport copies the original files, such as HEIC, ProRAW, Live Photos,
+  videos, GIFs and camera RAW, and never converts them.
+- You choose how files are named: with the date in the name, in year and month
+  folders, or with a pattern of your own.
+- You can import a range of dates, and choose which kinds to import: photos,
+  Live Photos and their videos, videos, screenshots, and screen recordings.
+- Mark favorites in Photos on your iPhone, then choose **Only favorites** in
+  Rollport to import just those photos and videos. Rollport 0.4.0 and earlier
+  don’t have this option.
+- Photos in the Hidden album stay on the iPhone unless you choose to import
+  them: with the rest, into a `Hidden` folder, or into a `Hidden` folder in
+  each month. Hidden photos imported earlier can be moved there.
+- `rollport import` imports [from the command line](#command-line), for a
+  script or a scheduled task.
+- A photo you edited on the iPhone comes with its edit, saved beside the
+  original.
+- You can stop an import at any time and continue it later. Unplugging the
+  iPhone during an import loses nothing.
+- Rollport remembers each iPhone's folder. To switch folders, drop a folder on
+  the window.
+- On the keyboard, <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> imports,
+  <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>.</kbd> stops,
+  <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>+</kbd>/<kbd>−</kbd>/<kbd>0</kbd> zooms,
+  and <kbd>⌘</kbd><kbd>?</kbd> or <kbd>F1</kbd> opens the help.
+- Rollport runs on Windows, macOS and Linux.
+- Rollport is free and open source, needs no account, and works offline.
+- When Rollport opens and the computer is online, Rollport asks GitHub whether
+  a newer version is out. Rollport installs a newer version only when you click
+  **Update**. To stop the check, untick **Check for updates automatically** in
+  the cog menu.
 
 See the [help](https://artificiadrian.github.io/rollport/help) for everything
 Rollport does.
@@ -73,7 +94,7 @@ Older versions are on the
   System Settings → Privacy & Security.
 - Windows: requires [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k)
   (Microsoft Store) or iTunes. The app isn't signed, so SmartScreen warns
-  you: More info → Run anyway.
+  you; click More info, then Run anyway.
 - Linux: requires `usbmuxd` (`apt install usbmuxd` / `dnf install usbmuxd`).
   Make the AppImage runnable first: `chmod +x Rollport.AppImage`.
 
@@ -85,23 +106,6 @@ Rollport imports what is on the iPhone. With Optimize iPhone Storage on, many
 originals are only in iCloud;
 [download them to the iPhone first](https://artificiadrian.github.io/rollport/help/troubleshooting#icloud).
 
-## Settings
-
-Open Options, then Settings. Each setting has an (i) that says what it does.
-
-- **Hidden photos**: what happens to the photos and videos in the iPhone's
-  Hidden album. Import like any other (what Rollport has always done, and the
-  default), leave on the iPhone, into a `Hidden` folder
-  (`Hidden/2026/09/IMG_0001.HEIC`), or, with file names that make folders, into
-  a `Hidden` folder in each of them (`2026/09/Hidden/IMG_0001.HEIC`). The
-  choice is for imports from then on, is saved with the folder, and is what a
-  new folder starts with. With any choice but the first, Rollport shows no
-  hidden photo in its window, and imports nothing while it cannot read which
-  photos are hidden.
-- **Updates**: Check for updates asks GitHub for this repository's newest
-  release when you press it, and at no other time.
-- **Show advanced settings**: adds an Advanced tab with the command below.
-
 ## Command line
 
 ```sh
@@ -111,8 +115,8 @@ rollport import --wait 300           # wait up to 5 minutes for the iPhone
 rollport --help
 ```
 
-The Advanced tab of the Settings shows the command with the path it has on
-your computer. It waits for an iPhone that is plugged in, unlocked and trusted,
+**Copy the import command**, in the menu at the end of the window's bottom row,
+copies it with the path it has on your computer. It waits for an iPhone that is plugged in, unlocked and trusted,
 imports what is new with the folder's own settings, and ends with 0 when
 everything was imported, 1 when something was not, and 2 when it could not
 start. It opens no window and changes nothing the window remembers.
@@ -126,12 +130,12 @@ or use `xvfb-run`.
 Rollport reads these, and sets only the first. A value you set yourself always
 wins.
 
-| Variable                                                            | What Rollport does with it                                                                                                                                                       |
-| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `__NV_DISABLE_EXPLICIT_SYNC`                                        | Linux: set to `1` when the NVIDIA driver is loaded and you have not set it. This stops WebKitGTK's Wayland crash ("Error 71") and keeps the GPU drawing. Set `0` to turn it off. |
-| `WEBKIT_DISABLE_DMABUF_RENDERER`, `WEBKIT_DISABLE_COMPOSITING_MODE` | Linux: never set by Rollport. If you set one (to anything but `0`), WebKitGTK draws without the GPU, and Rollport changes screens without animation, which would crash it.       |
-| `APPIMAGE`                                                          | Linux: set by the AppImage. Rollport then changes screens without animation, because the AppImage's older WebKitGTK crashes on it.                                               |
-| `USBMUXD_SOCKET_ADDRESS`                                            | Where usbmuxd listens: a socket path or `host:port`. The default is `/var/run/usbmuxd`, or `127.0.0.1:27015` on Windows.                                                         |
+| Variable                                                            | What Rollport does with it                                                                                                                                                                        |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `__NV_DISABLE_EXPLICIT_SYNC`                                        | Linux: set to `1` when the NVIDIA driver is loaded and you have not set it. This stops WebKitGTK's Wayland crash ("Error 71") and keeps the GPU drawing. Set `0` to turn it off.                  |
+| `WEBKIT_DISABLE_DMABUF_RENDERER`, `WEBKIT_DISABLE_COMPOSITING_MODE` | Linux: never set by Rollport. If you set one (to anything but `0`), WebKitGTK draws without the GPU, and Rollport changes screens without animation, because the animation would crash WebKitGTK. |
+| `APPIMAGE`                                                          | Linux: set by the AppImage. Rollport then changes screens without animation, because the AppImage's older WebKitGTK crashes on it.                                                                |
+| `USBMUXD_SOCKET_ADDRESS`                                            | Where usbmuxd listens: a socket path or `host:port`. The default is `/var/run/usbmuxd`, or `127.0.0.1:27015` on Windows.                                                                          |
 
 ## Why I made this
 
@@ -157,7 +161,12 @@ pnpm tauri dev
 
 ## Licence
 
-MIT
+The code and the site are under the MIT licence, so you are welcome to copy,
+change and share them.
+
+The name Rollport and its icon belong to this project. If you publish a changed
+version, please give it a name and an icon of its own, so people can tell it
+apart from this one.
 
 ---
 

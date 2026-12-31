@@ -1,14 +1,23 @@
 <script lang="ts">
     import FolderIcon from "@lucide/svelte/icons/folder"
-    import Button from "$lib/components/Button.svelte"
-    import Footer from "$lib/components/Footer.svelte"
-    import Prompt from "$lib/components/Prompt.svelte"
-    import { fitText } from "$lib/fit"
-    import { places, tell, type Screen } from "$lib/flow"
+    import Button from "./Button.svelte"
+    import Footer from "./Footer.svelte"
+    import Prompt from "./Prompt.svelte"
+    import { fitText } from "../fit"
+    import { places, tell, type Screen, type Updates } from "../flow"
 
     // What the window says before there is a folder: no phone to import from
     // yet, or no folder to import into.
-    let { view }: { view: Extract<Screen, { screen: "setup" }> } = $props()
+    let {
+        view,
+        updates,
+    }: { view: Extract<Screen, { screen: "setup" }>; updates: Updates } =
+        $props()
+
+    /// The suggested folder's names, made from the path alone, a string, so
+    /// a flow event with the same folder does not fit the line again.
+    const suggested = $derived(view.offer?.suggested ?? null)
+    const names = $derived(suggested === null ? [] : places(suggested))
 </script>
 
 <!-- Centred under the same 28 px as Sync's screens; a screen too tall for
@@ -38,7 +47,7 @@
                     />
                     <span
                         class="grow truncate text-sm font-medium"
-                        {@attach fitText(places(view.offer.suggested))}
+                        {@attach fitText(names)}
                     ></span>
                     <span
                         class="flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium text-muted transition-colors group-hover:bg-element group-hover:text-ink group-active:bg-fill"
@@ -72,4 +81,4 @@
     </div>
 </div>
 
-<Footer variant="help" />
+<Footer {updates} />

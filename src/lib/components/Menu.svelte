@@ -6,21 +6,22 @@
     // A menu of answers, drawn by the app: the system's menu is plain white
     // on Windows, whatever the theme. The trigger is the caller's to draw;
     // the list looks the same everywhere.
-    let {
-        value,
-        items,
-        onchoose,
-        label,
-        title,
-        class: look,
-        children,
-        multiple,
-        ontick,
-    }: {
-        /// One answer, or with `multiple` every answer that is ticked: the
-        /// list then stays open, and a click ticks or unticks.
-        value?: string
-        multiple?: string[]
+    /// One answer, or every answer that is ticked: the list then stays
+    /// open, and a click ticks or unticks.
+    type Mode =
+        | {
+              value: string
+              /// Called with the item chosen. The menu shows `value` until
+              /// the caller's answer changes it.
+              onchoose: (value: string) => void
+          }
+        | {
+              ticked: string[]
+              /// Called with every answer ticked.
+              ontick: (values: string[]) => void
+          }
+
+    let props: Mode & {
         /// `detail` is a second, quieter line; `mono` sets it as code.
         items: {
             value: string
@@ -35,11 +36,6 @@
             indent?: boolean
             disabled?: boolean
         }[]
-        /// Called with the item chosen. The menu shows `value` until the
-        /// caller's answer changes it.
-        onchoose?: (value: string) => void
-        /// Called with every answer ticked, when `multiple` is given.
-        ontick?: (values: string[]) => void
         /// What a screen reader calls the trigger.
         label: string
         title?: string
@@ -49,15 +45,18 @@
         children: Snippet
     } = $props()
 
+    const { items, label, title, class: look, children } = $derived(props)
+    const ticked = $derived("ticked" in props ? props.ticked : null)
+
     const id = $props.id()
 </script>
 
 <!-- Controlled: a choice Rust refuses must not stay ticked. -->
-{#if multiple}
+{#if "ticked" in props}
     <Select.Root
         type="multiple"
         {items}
-        bind:value={() => multiple, (next) => ontick?.(next)}
+        bind:value={() => props.ticked, (next) => props.ontick(next)}
     >
         {@render list()}
     </Select.Root>
@@ -66,8 +65,8 @@
         type="single"
         {items}
         bind:value={
-            () => value ?? "",
-            (next) => next && next !== value && onchoose?.(next)
+            () => props.value,
+            (next) => next && next !== props.value && props.onchoose(next)
         }
     >
         {@render list()}
@@ -95,7 +94,7 @@
             aria-label={label}
             sideOffset={4}
             collisionPadding={8}
-            class="z-60 max-h-(--bits-select-content-available-height) w-max max-w-(--bits-select-content-available-width) min-w-(--bits-select-anchor-width) overflow-y-auto rounded-lg border border-line bg-canvas p-1 text-sm shadow-lg transition-[opacity,translate] duration-150 ease-out outline-none data-ending-style:translate-y-2 data-ending-style:opacity-0 data-starting-style:translate-y-2 data-starting-style:opacity-0 motion-reduce:transition-none"
+            class="z-60 max-h-(--bits-select-content-available-height) w-max max-w-(--bits-select-content-available-width) min-w-(--bits-select-anchor-width) overflow-y-auto rounded-lg border border-line bg-canvas p-1 text-sm shadow-lg transition-[opacity,translate] duration-150 ease-out outline-none [view-transition-name:options-menu] data-ending-style:translate-y-2 data-ending-style:opacity-0 data-starting-style:translate-y-2 data-starting-style:opacity-0 motion-reduce:transition-none"
         >
             {#each items as item, at (item.value)}
                 <Select.Item
@@ -115,20 +114,17 @@
                             {...props}
                             aria-selected={selected ? "true" : "false"}
                             aria-disabled={item.disabled || undefined}
-                            aria-label={item.indent
-                                ? `${items.findLast((other, i) => i < at && !other.indent)?.label ?? ""}: ${item.label}`
-                                : undefined}
                         >
                             <!-- As tall as the label's line, so it centres on it.
                              Several answers are boxes; one answer, a dot. -->
                             <span class="flex h-5 shrink-0 items-center">
-                                {#if multiple}
+                                {#if ticked}
                                     <span
                                         class={[
                                             "flex size-4 items-center justify-center rounded-sm border",
                                             selected
                                                 ? "border-ink bg-ink text-canvas"
-                                                : "border-edge",
+                                                : "border-muted",
                                         ]}
                                     >
                                         {#if selected}
@@ -145,12 +141,12 @@
                                             "flex size-4 items-center justify-center rounded-full border",
                                             selected
                                                 ? "border-ink"
-                                                : "border-edge",
+                                                : "border-muted",
                                         ]}
                                     >
                                         {#if selected}
                                             <span
-                                                class="size-2 rounded-full bg-ink"
+                                                class="size-2 rounded-full border-4 border-ink"
                                             ></span>
                                         {/if}
                                     </span>
@@ -164,20 +160,31 @@
                                 </span>
                             {/if}
                             <span class="flex min-w-0 flex-col">
+                                {#if item.indent}
+                                    <span class="sr-only">
+                                        {items.findLast(
+                                            (other, i) =>
+                                                i < at && !other.indent,
+                                        )?.label}:
+                                    </span>
+                                {/if}
                                 <span class="truncate">{item.label}</span>
                                 {#if item.detail}
                                     <span
                                         class="truncate text-xs text-muted {item.mono
                                             ? 'font-mono'
-                                            : ''}">{item.detail}</span
+                                            : ''}"
                                     >
+                                        {item.detail}
+                                    </span>
                                 {/if}
                             </span>
                             {#if item.aside}
                                 <span
-                                    class="ml-auto pl-6 text-xs leading-5 text-faint tabular-nums"
-                                    >{item.aside}</span
+                                    class="ml-auto pl-6 text-xs leading-5 text-muted tabular-nums"
                                 >
+                                    {item.aside}
+                                </span>
                             {/if}
                         </div>
                     {/snippet}

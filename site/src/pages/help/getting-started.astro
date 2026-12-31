@@ -30,39 +30,41 @@ const systems = [
 
 <Help
     title="Get started: Rollport"
-    description="Install Rollport, connect your iPhone, choose a folder, and do the first import. For Mac, Windows, and Linux."
+    description="Install Rollport, connect your iPhone, choose a folder, and do the first import. The steps cover Mac, Windows, and Linux."
     wide
 >
+    <h1 class="text-3xl font-semibold">Get started</h1>
     <!-- A download from any button lands here (?file=): it starts, and this
          says which, with the steps for that file's system below. -->
-    <p
-        class="mb-8 hidden self-start rounded-xl bg-element px-4 py-3 text-sm text-muted data-shown:block [&_b]:font-semibold [&_b]:text-ink"
-        data-downloading
-        data-files={JSON.stringify(
-            Object.fromEntries(
-                files.map((file) => [
-                    file.name,
-                    { os: file.os, url: fileUrl(file.name) },
-                ]),
-            ),
-        )}
-    >
-        <b></b> is downloading. If it does not start,{" "}
-        <a class="link text-ink" href="#">
-            download it again
-        </a>
-        .
-    </p>
-    <h1 class="text-3xl font-semibold">Get started</h1>
+    <div role="status">
+        <p
+            class="mt-4 hidden w-fit rounded-xl bg-element px-4 py-3 text-sm text-muted wrap-anywhere data-shown:block [&_b]:font-semibold [&_b]:text-ink"
+            data-downloading
+            data-files={JSON.stringify(
+                Object.fromEntries(
+                    files.map((file) => [
+                        file.name,
+                        { os: file.os, url: fileUrl(file.name) },
+                    ]),
+                ),
+            )}
+        >
+            <b></b> is downloading. If it does not start,{" "}
+            <a class="link text-ink" href="#">
+                download it again
+            </a>
+            .
+        </p>
+    </div>
     <p class="mt-4 text-lg text-muted text-pretty">
-        A few steps, the first time only. After that, connect the iPhone and
-        click <b>Import</b>.
+        You only need these steps the first time. After that, connect the iPhone
+        and click <b>Import</b>.
     </p>
     <!-- Radio buttons: one of three, with arrow keys, announced as such. -->
-    <fieldset class="mt-6 inline-grid grid-cols-3 gap-1 self-start rounded-xl bg-element p-1">
+    <fieldset class="mt-6 inline-grid min-w-0 grid-cols-3 gap-1 self-start rounded-xl bg-element p-1">
         <legend class="sr-only">Steps for</legend>
         {systems.map(({ os, label }) => (
-            <label class="cursor-pointer rounded-lg px-4 py-1.5 text-center text-muted transition-colors hover:text-ink has-checked:bg-canvas dark:has-checked:bg-fill has-checked:font-medium has-checked:text-ink has-checked:shadow-xs has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ink">
+            <label class="cursor-pointer rounded-lg px-2 py-1.5 text-center text-muted underline-offset-4 transition-colors hover:text-ink sm:px-4 has-checked:bg-canvas dark:has-checked:bg-fill has-checked:font-medium has-checked:text-ink has-checked:underline has-checked:shadow-xs has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ink">
                 <input class="sr-only" type="radio" name="os" value={os} />
                 {label}
             </label>
@@ -75,8 +77,9 @@ const systems = [
         <Step id="apple-devices">
             <StepBody>
                 <p>
-                    Windows needs Apple's USB driver to see the iPhone. Install
-                    Apple Devices from the Microsoft Store, or iTunes.
+                    Windows needs Apple's USB driver before it can see an
+                    iPhone. To get the driver, install Apple Devices from the
+                    Microsoft Store, or install iTunes.
                 </p>
                 <Button
                     slot="after"
@@ -104,8 +107,9 @@ const systems = [
         <Step id="usbmuxd">
             <StepBody>
                 <p>
-                    Rollport reaches the iPhone through <code>usbmuxd</code>.
-                    Install it with your package manager:
+                    Rollport talks to the iPhone through <code>usbmuxd</code>, a
+                    small system service. Install <code>usbmuxd</code> with your
+                    package manager:
                 </p>
                 <CommandList
                     slot="after"
@@ -148,7 +152,7 @@ const systems = [
                     </div>
                     <FirstTime>
                         macOS blocks Rollport, because Apple has not notarized
-                        it yet. Close the message, then open{" "}
+                        Rollport yet. Close the message, then open{" "}
                         <b>System Settings</b> › <b>Privacy &amp; Security</b>{" "}
                         and click <b>Open Anyway</b>.
                     </FirstTime>
@@ -183,8 +187,8 @@ const systems = [
                 <Fragment slot="after">
                     <FormatTabs os="windows" />
                     <FirstTime>
-                        Windows may say it protected your PC, because Rollport
-                        is not signed yet. Click <b>More info</b>, then{" "}
+                        Windows may say that it protected your PC, because
+                        Rollport is not signed yet. Click <b>More info</b>, then{" "}
                         <b>Run anyway</b>.
                     </FirstTime>
                 </Fragment>
@@ -215,12 +219,16 @@ const systems = [
                     Connect the iPhone with a USB cable and unlock it. The first
                     time, the iPhone asks whether to trust this computer: tap{" "}
                     <b>Trust</b>, then enter your passcode. Trust only your own
-                    computer, or one you know. Rollport waits and tells you what
-                    to do.
+                    computer, or one you know. Until the iPhone is ready,
+                    Rollport waits and tells you what to do next.
                 </p>
                 <p>
-                    Nothing goes over the internet: the photos go only through
-                    the cable.
+                    Your photos travel only through the cable. When Rollport
+                    opens, it asks GitHub whether a newer version is out, and it
+                    sends nothing about you or your photos. To stop Rollport
+                    from checking for updates, untick{" "}
+                    <b>Check for updates automatically</b> in the menu under the
+                    cog at the bottom right.
                 </p>
                 <Window
                     slot="art"
@@ -234,11 +242,11 @@ const systems = [
         <Step id="folder">
             <StepBody>
                 <p>
-                    Choose where the photos go. Rollport suggests a folder:
-                    click <b>Change…</b> to pick another, or drop a folder on
+                    Choose the folder the photos go into. Rollport suggests one.
+                    To pick another, click <b>Change…</b> or drop a folder on
                     the window. Then click <b>Use this folder</b>. Use the same
-                    folder every time: it keeps a record of what it already has,
-                    so each import adds only what is new.
+                    folder each time so Rollport can check its import history
+                    and skip files you have already imported.
                 </p>
                 <Window
                     slot="art"
@@ -252,17 +260,25 @@ const systems = [
         <Step id="import">
             <StepBody>
                 <p>
-                    Rollport counts the photos and videos the folder does not
-                    have yet, as the Photos app on the iPhone counts them, and
-                    shows the newest. The line below names the photos and
-                    videos. When Live Photo videos or edits add files of their
-                    own, it also says how many files that is. Click{" "}
-                    <b>Import</b>.
+                    Rollport counts the new photos and videos available on the
+                    iPhone and shows the newest ones. The line under the number
+                    says how many are photos and how many are videos. Live Photo
+                    videos and edited photos are separate files, so when there
+                    are some, the line also gives the total number of files.
                 </p>
                 <p>
-                    Files are copied unchanged, so HEIC stays HEIC. Each file
-                    keeps the date and time it was taken. Nothing on the iPhone
-                    is deleted.
+                    If some originals are stored only in iCloud,{" "}
+                    <a href={url("/help/troubleshooting/#icloud")}>
+                        download them to the iPhone
+                    </a>{" "}
+                    first. Reconnect the iPhone when the download finishes so
+                    Rollport can count the new files.
+                </p>
+                <p>
+                    Click <b>Import</b>. Rollport copies the files unchanged, so
+                    a HEIC photo stays a HEIC file. Each file is dated with the
+                    date and time the photo was taken. Rollport deletes nothing
+                    on the iPhone.
                 </p>
                 <p>
                     To import only some photos, or to name the files
@@ -280,7 +296,7 @@ const systems = [
     </ol>
 
     <p class="mt-12 text-muted">
-        Something does not work? See{" "}
+        If something does not work, see{" "}
         <a class="link text-ink" href={url("/help/troubleshooting")}>
             Troubleshooting
         </a>
@@ -326,5 +342,7 @@ const systems = [
     const step = location.hash
         ? document.getElementById(decodeURIComponent(location.hash.slice(1)))
         : null
-    show(file?.os ?? step?.dataset["only"] ?? root.dataset["os"] ?? "mac")
+    // On a phone the visitor's system is "other". The default steps are for Mac.
+    const system = radios.find((radio) => radio.value === root.dataset["os"])
+    show(file?.os ?? step?.dataset["only"] ?? system?.value ?? "mac")
 </script>

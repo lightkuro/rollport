@@ -1,0 +1,63 @@
+---
+import Footer from "../components/Footer.astro"
+import Page from "../layouts/Page.astro"
+import { site } from "../site"
+---
+
+<Page
+    title="Rollport privacy policy"
+    description="How Rollport handles your photos and what GitHub receives when you visit the website or check for updates."
+    stickyHeader
+>
+    <main id="main" tabindex="-1" class="wrap flex flex-1 flex-col pt-12">
+        <h1 class="text-3xl font-semibold">Privacy policy</h1>
+        <div class="mt-4 space-y-4">
+            <p>
+                The Rollport maintainer does not collect personal data through
+                the app. Rollport copies your photos and videos over USB to the
+                folder you choose. Rollport requires no account and sends no
+                analytics or crash reports.
+            </p>
+
+            <h2 class="pt-6 text-xl font-semibold">Update checks</h2>
+            <p>
+                Automatic update checks are on by default. When you open the app
+                with checks enabled, Rollport asks GitHub for public release
+                information. Turning checks back on can also send a request.
+                GitHub receives your IP address and standard request details,
+                including the updater's name and version. The request contains
+                no photos, file names or iPhone identifiers.
+            </p>
+            <p>
+                To stop the automatic check, untick{" "}
+                <strong>Check for updates automatically</strong> in the cog
+                menu. If you choose to install an available update, Rollport
+                downloads it from GitHub.
+            </p>
+            <h2 class="pt-6 text-xl font-semibold">Website and downloads</h2>
+            <p>
+                GitHub Pages hosts the Rollport website and logs visitors' IP
+                addresses for security. GitHub also hosts Rollport's downloads.
+                Its{" "}
+                <a
+                    class="link"
+                    href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement"
+                >
+                    privacy statement
+                </a>{" "}
+                explains what GitHub collects.
+            </p>
+            <h2 class="pt-6 text-xl font-semibold">Contact</h2>
+            <p>
+                You can ask general privacy questions in the public{" "}
+                <a class="link" href={`${site.repo}/issues`}>
+                    Rollport issue tracker
+                </a>
+                . Anyone can read what you post there. Before posting an import
+                report, remove file names and other details you want to keep
+                private.
+            </p>
+        </div>
+        <Footer />
+    </main>
+</Page>

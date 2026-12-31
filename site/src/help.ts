@@ -30,9 +30,8 @@ export const help = [
             { id: "copying", title: "During an import" },
             { id: "again", title: "After an import, and the next one" },
             { id: "folders", title: "Folders and iPhones" },
-            { id: "settings", title: "Settings, and hidden photos" },
-            { id: "command-line", title: "Import from the command line" },
             { id: "keys", title: "Keyboard shortcuts" },
+            { id: "updates", title: "Updating Rollport" },
             { id: "remembered", title: "What Rollport remembers" },
         ],
     },
@@ -69,6 +68,10 @@ export const help = [
                 id: "camera-roll",
                 title: "Cannot read the camera roll",
             },
+            {
+                id: "photos-unread",
+                title: "Cannot tell which photos are hidden",
+            },
             { id: "folder-unusable", title: "Cannot use this folder" },
             { id: "not-enough-space", title: "Not enough space" },
             {
@@ -90,6 +93,7 @@ export const help = [
                 id: "windows-heic",
                 title: "Windows cannot open the photos or videos",
             },
+            { id: "update-failed", title: "The update does not work" },
             { id: "forget", title: "Make Rollport forget its folders" },
             { id: "something-else", title: "Something else" },
         ],
@@ -107,6 +111,12 @@ export const help = [
 }[]
 
 export type SectionId = (typeof help)[number]["sections"][number]["id"]
+
+/** The questions on Troubleshooting, which the app links to by id. */
+export type Question = Extract<
+    (typeof help)[number],
+    { href: "/help/troubleshooting" }
+>["sections"][number]["id"]
 
 export function sectionTitle(id: SectionId): string {
     for (const page of help)

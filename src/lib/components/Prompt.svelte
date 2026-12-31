@@ -5,9 +5,11 @@
     import LoaderCircle from "@lucide/svelte/icons/loader-circle"
     import Lock from "@lucide/svelte/icons/lock"
     import TriangleAlert from "@lucide/svelte/icons/triangle-alert"
-    import HelpLink from "$lib/components/HelpLink.svelte"
-    import Reason from "$lib/components/Reason.svelte"
-    import type { Said } from "$lib/flow"
+    import RotateCw from "@lucide/svelte/icons/rotate-cw"
+    import Button from "./Button.svelte"
+    import HelpLink from "./HelpLink.svelte"
+    import Reason from "./Reason.svelte"
+    import { mac, tell, type Said } from "../flow"
 
     let {
         said,
@@ -70,29 +72,40 @@
     </div>
 </div>
 
-<p class="mt-3 text-2xl font-semibold">
+<h1 class="mt-3 text-2xl font-semibold">
     {said.title}
-</p>
+</h1>
 <p class="mt-2 text-sm text-muted">{said.detail}</p>
 
 {#if said.reason}
     <Reason reason={said.reason} />
 {/if}
 
-{#if said.art === "trouble"}
+{#if said.links?.length}
     <div class="flex gap-3">
-        {#if said.store}
-            <HelpLink page="apple-devices">Get Apple Devices</HelpLink>
-        {/if}
-        <HelpLink page={said.answer ?? "troubleshooting"}>
-            {said.answer === "linux-usbmuxd"
-                ? "How to fix usbmuxd"
-                : "Troubleshooting"}
-        </HelpLink>
+        {#each said.links as link (link.label)}
+            <HelpLink page={link.page} section={link.section}>
+                {link.label}
+            </HelpLink>
+        {/each}
     </div>
 {/if}
 
 {@render children?.()}
+
+{#if said.again}
+    <!-- The window's main button: ⌘⏎ presses it (Sync's shortcut). -->
+    <Button
+        variant="main"
+        onclick={() => tell("rescan")}
+        title={`Check again (${mac ? "⌘⏎" : "Ctrl+Enter"})`}
+        aria-keyshortcuts={mac ? "Meta+Enter" : "Control+Enter"}
+        class="mt-6"
+    >
+        <RotateCw size={14} aria-hidden="true" />
+        Check again
+    </Button>
+{/if}
 
 {#if said.status}
     <span

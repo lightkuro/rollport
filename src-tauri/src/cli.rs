@@ -19,8 +19,8 @@ use std::{
 use tauri::AppHandle;
 
 use crate::{
-    choose_folder, lock, note,
-    state::{Device, End, Flow, FolderView, Hidden, Need, Report, RollView, Run, Source, State},
+    choose_folder, note, peek,
+    state::{Device, End, Flow, FolderView, Need, Report, RollView, Run, Source, State},
 };
 
 /// What the words on the command line ask for.
@@ -180,7 +180,7 @@ enum Step {
 
 const NO_IPHONE: &str = "Waiting for an iPhone: plug it in with a USB cable and unlock it.";
 
-fn step(flow: &Flow, hidden: Hidden) -> Step {
+fn step(flow: &Flow) -> Step {
     let wait = |line: &str, idle| Step::Wait {
         line: line.into(),
         idle,
@@ -226,7 +226,7 @@ fn step(flow: &Flow, hidden: Hidden) -> Step {
                 NOT_STARTED,
             );
         }
-        FolderView::Opening => return wait("Opening the folder.", false),
+        FolderView::Opening { .. } => return wait("Opening the folder.", false),
         FolderView::Broken { path, reason } => {
             return end(
                 format!("Cannot use the folder {path}: {reason}"),
@@ -235,33 +235,53 @@ fn step(flow: &Flow, hidden: Hidden) -> Step {
         }
         FolderView::Known { path, .. } => path,
     };
+    // As State::start_import refuses it.
+    let hidden_apart = matches!(
+        &flow.folder,
+        FolderView::Known { takes, hidden_place, .. } if !takes.hidden() || hidden_place.apart()
+    );
 
     match &flow.roll {
         None => wait("Reading the camera roll.", false),
         // A locked iPhone answers, but not with its files. Rollport keeps
         // asking, and so the wait for a person goes on.
         Some(RollView::Reading {
-            failed: Some(reason),
+            failed: Some(Need::Unlock),
             ..
-        }) => wait(
-            &format!("Cannot read the camera roll yet. Unlock the iPhone. ({reason})"),
-            true,
-        ),
+        }) => wait("Unlock the iPhone.", true),
+        Some(RollView::Reading {
+            failed: Some(need), ..
+        }) => wait(&format!("Cannot read the camera roll yet: {need}"), true),
         Some(RollView::Reading { .. }) => wait("Reading the camera roll.", false),
-        Some(RollView::Done { new, undated, .. }) => {
+        Some(RollView::Done {
+            new,
+            undated,
+            missed,
+            ..
+        }) => {
             if new.files == 0 {
+                // As the window: a reading that could not see everything
+                // cannot say everything is here.
+                if *undated || *missed > 0 {
+                    return end(
+                        format!(
+                            "Nothing new was found, but Rollport could not read everything on \
+                             {name}, so it cannot tell if {folder} has it all. Try again."
+                        ),
+                        PARTLY,
+                    );
+                }
                 return end(
                     format!("Up to date: {folder} has every photo and video of {name}."),
                     DONE,
                 );
             }
 
-            // As State::start_import refuses it.
-            if *undated && hidden != Hidden::Include {
+            if *undated && hidden_apart {
                 return end(
                     "Rollport could not read which photos are hidden on this iPhone, and this \
                      folder keeps hidden photos apart or leaves them on the iPhone, so nothing \
-                     is imported. Try again, or change Hidden photos in the window's Settings."
+                     is imported. Try again, or change Hidden album in the window's Options."
                         .into(),
                     NOT_STARTED,
                 );
@@ -349,22 +369,22 @@ pub async fn import(app: AppHandle, options: Options) -> i32 {
         // for another, that one is opened in its place, as choosing it in
         // the window does: for this run, since nothing is remembered.
         let elsewhere = to.as_ref().filter(|to| {
-            let state = lock(&app);
-            state.phone.is_some() && !state.copying() && state.folder.path() != Some(to.as_path())
+            peek(&app, |state| {
+                state.phone.is_some()
+                    && !state.copying()
+                    && state.folder.path() != Some(to.as_path())
+            })
         });
         if let Some(to) = elsewhere {
             choose_folder(&app, to.clone());
         }
 
-        let (flow, hidden, on_phone) = {
-            let state = lock(&app);
-            (state.view(), state.hidden(), state.phone.is_some())
-        };
+        let (flow, on_phone) = peek(&app, |state| (state.view(), state.phone.is_some()));
 
         // Until its folder is the one asked for, an iPhone's own folder is
         // not what this run is about.
         let now = if to.is_some() && !on_phone {
-            match step(&flow, hidden) {
+            match step(&flow) {
                 wait @ Step::Wait { idle: true, .. } => wait,
                 _ => Step::Wait {
                     line: NO_IPHONE.into(),
@@ -372,7 +392,7 @@ pub async fn import(app: AppHandle, options: Options) -> i32 {
                 },
             }
         } else {
-            step(&flow, hidden)
+            step(&flow)
         };
 
         match now {
@@ -425,17 +445,19 @@ pub async fn import(app: AppHandle, options: Options) -> i32 {
         tokio::select! {
             report = &mut copy => break report,
             _ = tell.tick() => {
-                if let Some(line) = progress(&lock(&app)) {
+                if let Some(line) = peek(&app, progress) {
                     say(&line);
                 }
             }
         }
     };
 
-    // Refused between the look and the start: the iPhone left, or another
-    // import took the last new file.
+    // Refused between the look and the start: the iPhone left or was locked,
+    // or another import took the last new file.
     let Some(report) = report else {
-        say("The import could not start: the iPhone or the folder changed. Try again.");
+        say(
+            "The import could not start: the iPhone was locked, or it or the folder changed. Try again.",
+        );
         return NOT_STARTED;
     };
 
@@ -451,8 +473,9 @@ pub async fn import(app: AppHandle, options: Options) -> i32 {
 fn ended(report: &Report) -> i32 {
     match (&report.end, &report.trouble) {
         (End::Done, None) => DONE,
-        // Before a file moved: the folder is held by another import, or
-        // could not be written to at all.
+        // Before a file moved: another import holds the folder, or it could
+        // not be written to at all.
+        (End::Busy, _) => NOT_STARTED,
         (End::Failed { .. }, _) if report.imported == 0 => NOT_STARTED,
         _ => PARTLY,
     }
@@ -461,8 +484,10 @@ fn ended(report: &Report) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Devices, Folder, FolderFacts, Media, Settings};
-    use std::{collections::HashSet, path::Path};
+    use crate::state::{
+        Devices, Folder, FolderFacts, Media, Place, Setting, Settings, Takes, Walked, key,
+    };
+    use std::collections::{HashMap, HashSet};
 
     fn words(line: &str) -> impl Iterator<Item = OsString> {
         line.split_whitespace()
@@ -567,12 +592,12 @@ mod tests {
     }
 
     /// The state with this iPhone listed, and /tmp/x opened with these facts.
-    fn state(devices: Vec<Device>, keys: HashSet<crate::library::Key>) -> State {
-        let mut state = State::new();
-        state.devices(Devices::Listed(devices));
-        state.choose_destination("/tmp/x".into());
-        state.opened(
-            Path::new("/tmp/x"),
+    fn state(devices: Vec<Device>, keys: HashSet<crate::state::Key>) -> State {
+        let mut state = State::new(None, None, HashMap::new(), true);
+        state.heard(Devices::Listed(devices));
+        let opened = state.choose_destination("/tmp/x".into()).folder.unwrap();
+        state.folder_read(
+            opened,
             Ok(FolderFacts {
                 keys,
                 last: None,
@@ -585,12 +610,25 @@ mod tests {
     }
 
     fn read(state: &mut State, media: Vec<Media>, undated: Option<&str>) {
-        let ticket = state.reading_ticket().expect("a reading is waited for");
-        state.roll_read(ticket, Ok((media, undated.map(String::from))));
+        let ticket = ticket(state);
+        state.roll_read(
+            ticket,
+            Ok(Walked {
+                media,
+                undated: undated.map(String::from),
+                missed: 0,
+                favorites_available: true,
+            }),
+        );
+    }
+
+    /// The reading that is waited for, asked for again.
+    fn ticket(state: &mut State) -> u64 {
+        state.rescan().reading.expect("a reading is waited for").1
     }
 
     fn now(state: &State) -> Step {
-        step(&state.view(), state.hidden())
+        step(&state.view())
     }
 
     #[test]
@@ -615,16 +653,16 @@ mod tests {
         assert!(idle(&waiting(Need::Unlock)).contains("Unlock"));
         assert!(idle(&waiting(Need::Replug)).contains("plug it in again"));
 
-        let mut unavailable = State::new();
-        unavailable.devices(Devices::Unavailable {
+        let mut unavailable = State::new(None, None, HashMap::new(), true);
+        unavailable.heard(Devices::Unavailable {
             reason: "usbmuxd is unreachable".into(),
         });
         assert!(idle(&unavailable).contains("usbmuxd is unreachable"));
 
         // Locked after it was trusted: the camera roll will not open.
         let mut locked = state(vec![phone()], HashSet::new());
-        let ticket = locked.reading_ticket().unwrap();
-        locked.roll_read(ticket, Err("the device is locked".into()));
+        let at = ticket(&mut locked);
+        locked.roll_read(at, Err(Need::Unlock));
         assert!(idle(&locked).contains("Unlock the iPhone"));
     }
 
@@ -669,7 +707,7 @@ mod tests {
     #[test]
     fn nothing_new_ends_well() {
         let file = photo("/DCIM/100APPLE/IMG_0001.HEIC");
-        let mut state = state(vec![phone()], HashSet::from([crate::library::key(&file)]));
+        let mut state = state(vec![phone()], HashSet::from([key(&file)]));
         read(&mut state, vec![file], None);
 
         assert!(
@@ -680,27 +718,41 @@ mod tests {
     /// As the window: no import while nobody knows which photos are hidden.
     #[test]
     fn it_does_not_start_an_import_the_state_would_refuse() {
-        let mut state = state(vec![phone()], HashSet::new());
-        state.set_hidden(Hidden::Skip);
-        read(
-            &mut state,
-            vec![photo("/DCIM/100APPLE/IMG_0001.HEIC")],
-            Some("Photos.sqlite: cannot open it"),
-        );
+        let unread = |settings: Vec<Setting>| {
+            let mut state = state(vec![phone()], HashSet::new());
+            for setting in settings {
+                state.setting_saved(std::path::Path::new("/tmp/x"), setting);
+            }
+            read(
+                &mut state,
+                vec![photo("/DCIM/100APPLE/IMG_0001.HEIC")],
+                Some("Photos.sqlite: cannot open it"),
+            );
+            state
+        };
+        let taken = || Setting::Takes(Takes::EVERYTHING.with_hidden(true));
 
-        assert!(matches!(
-            now(&state),
-            Step::End { code: NOT_STARTED, line } if line.contains("which photos are hidden")
-        ));
-        assert!(state.start_import().is_none());
+        // Left on the iPhone, and kept apart.
+        for settings in [vec![], vec![taken(), Setting::HiddenPlace(Place::Folder)]] {
+            let mut state = unread(settings);
+            assert!(matches!(
+                now(&state),
+                Step::End { code: NOT_STARTED, line } if line.contains("which photos are hidden")
+            ));
+            assert!(state.start_import().is_none());
+        }
+
+        let mut with_the_rest = unread(vec![taken()]);
+        assert!(matches!(now(&with_the_rest), Step::Go { .. }));
+        assert!(with_the_rest.start_import().is_some());
     }
 
     /// An iPhone the app has not imported from is not sent to a folder it
     /// was never given.
     #[test]
     fn an_iphone_with_no_folder_is_not_imported_anywhere() {
-        let mut state = State::new();
-        state.devices(Devices::Listed(vec![phone()]));
+        let mut state = State::new(None, None, HashMap::new(), true);
+        state.heard(Devices::Listed(vec![phone()]));
         assert!(matches!(state.folder, Folder::Unset { .. }));
 
         assert!(matches!(
@@ -711,10 +763,10 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_used_ends_it() {
-        let mut state = State::new();
-        state.devices(Devices::Listed(vec![phone()]));
-        state.choose_destination("/tmp/x".into());
-        state.opened(Path::new("/tmp/x"), Err("cannot find the folder".into()));
+        let mut state = State::new(None, None, HashMap::new(), true);
+        state.heard(Devices::Listed(vec![phone()]));
+        let opened = state.choose_destination("/tmp/x".into()).folder.unwrap();
+        state.folder_read(opened, Err("cannot find the folder".into()));
 
         assert!(matches!(
             now(&state),
@@ -734,6 +786,7 @@ mod tests {
             details: String::new(),
             newest: Vec::new(),
             udid: "a".into(),
+            name: String::new(),
         };
         let failed = || End::Failed {
             reason: "Another import is writing into this folder.".into(),
@@ -748,6 +801,7 @@ mod tests {
         assert_eq!(ended(&report(140, End::Unplugged, false)), PARTLY);
         assert_eq!(ended(&report(97, failed(), false)), PARTLY);
         assert_eq!(ended(&report(0, failed(), false)), NOT_STARTED);
+        assert_eq!(ended(&report(0, End::Busy, false)), NOT_STARTED);
     }
 
     #[test]

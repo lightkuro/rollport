@@ -9,63 +9,42 @@ import { execFileSync } from "node:child_process"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { webkit, type Page } from "playwright"
+import app from "../package.json" with { type: "json" }
 import {
     EVERYTHING,
     type Batch,
-    type Kind,
     type Print,
-    type Counts,
     type Device,
+    type Earlier,
     type Flow,
-    type Folder,
+    type Place,
     type Report,
     type Roll,
     type Run,
+    type Sorted,
 } from "../src/lib/flow.ts"
+import {
+    folder,
+    iphone,
+    kinds,
+    listed,
+    print,
+    waiting,
+} from "../src/lib/fixtures.ts"
 
 const root = new URL("../", import.meta.url)
-const build = fileURLToPath(new URL("build/", root))
+const build = fileURLToPath(new URL("dist/", root))
 const photos = fileURLToPath(new URL("site/demo/photos/", root))
 const out = new URL("screens/", root)
 
 // The facts, built up from a few pieces so each state says only what differs.
 
-const iphone: Device = {
-    state: "ready",
-    udid: "00008110-000A",
-    name: "Anna’s iPhone",
-    version: "26.1",
-}
 const other: Device = { ...iphone, udid: "00008030-000B", name: "Work iPhone" }
-const listed = (chosen: Device, ...more: Device[]): Flow["source"] => ({
-    source: "listed",
-    devices: [chosen, ...more],
-    chosen,
-})
-const waiting = (need: Extract<Device, { state: "waiting" }>["need"]) =>
-    listed({ state: "waiting", udid: iphone.udid, need })
+/// A folder that has imported, so its naming is frozen, with these changes.
+const imported = (changes: Parameters<typeof folder>[0] = {}) =>
+    folder({ frozen: true, layout: "{taken:%Y}/{taken:%m}/{name}", ...changes })
+const known = imported()
 
-const known: Folder = {
-    folder: "known",
-    path: "/Users/anna/Pictures/iPhone",
-    frozen: true,
-    lastImport: null,
-    free: 500e9,
-    network: false,
-    layout: "{taken:%Y}/{taken:%m}/{name}",
-    example: "2026/09/IMG_0001.HEIC",
-    takes: EVERYTHING,
-    hidden: "include",
-}
-const folder = (changes: Partial<Extract<Folder, { folder: "known" }>>) =>
-    ({ ...known, ...changes }) as Folder
-
-const print = (path: string, kind: Kind = "photos", edit = false): Print => ({
-    path,
-    name: path.split("/").pop() ?? path,
-    kind,
-    edit,
-})
 const NEWEST = [
     print("/DCIM/100APPLE/IMG_4821.HEIC"),
     print("/DCIM/100APPLE/IMG_4820.HEIC"),
@@ -77,14 +56,6 @@ const edit = (n: number): Print => ({
     name: `IMG_E${n}.JPG`,
     kind: "photos",
     edit: true,
-})
-const kinds = (photos: number, videos = 0, liveVideos = 0): Counts => ({
-    photos,
-    livePhotos: 0,
-    liveVideos,
-    videos,
-    screenshots: 0,
-    screenRecordings: 0,
 })
 // A twentieth are videos, a quarter come with a Live Photo video, and of the
 // new ones a thirtieth also come as an edit: all with their photos.
@@ -106,6 +77,7 @@ const done = (
     newest = NEWEST,
 ): Extract<Roll, { roll: "done" }> => ({
     roll: "done",
+    favoritesAvailable: true,
     all: {
         ...batch(files),
         newest: [
@@ -119,6 +91,7 @@ const done = (
         newest: fresh ? newest : [],
     },
     undated: false,
+    missed: 0,
     counts: {
         photos: Math.floor(fresh / 2),
         livePhotos: Math.floor(fresh / 4),
@@ -127,7 +100,7 @@ const done = (
         screenshots: 12,
         screenRecordings: 1,
     },
-    hidden: Math.floor(fresh / 26),
+    hidden: 3,
 })
 
 const base: Flow = {
@@ -136,6 +109,7 @@ const base: Flow = {
     roll: done(4210, 312),
     run: null,
     range: { range: "everything" },
+    favoritesOnly: false,
     presets: [
         // As many as done(4210, 312) counts new, and fewer in fewer days.
         { range: { range: "everything" }, items: 224 },
@@ -143,7 +117,7 @@ const base: Flow = {
         { range: { range: "last", days: 30 }, items: 75 },
         { range: { range: "last", days: 365 }, items: 224 },
     ],
-    advanced: false,
+    updates: { check: true, newer: null },
 }
 const finished = (
     end: Report,
@@ -162,6 +136,7 @@ const report = (changes: Partial<Report> = {}): Report =>
         end: "done",
         newest: (changes.imported ?? 312) ? NEWEST.slice(0, 2) : [],
         udid: iphone.udid,
+        name: iphone.name,
         details: "",
         ...changes,
     }) as Report
@@ -174,9 +149,11 @@ type State = {
     act?: (page: Page) => Promise<unknown>
     /// What set_layout answers, when it refuses.
     refuse?: string
-    /// What GitHub answers Check for updates: a release's tag, 404 with
-    /// no release, or no answer at all.
-    release?: string | 404 | null
+    /// Hidden photos the folder imported before it kept them apart, as
+    /// hidden_earlier answers; nothing to go by when left out.
+    earlier?: Earlier
+    /// What sort_hidden answers: what it moved, or why it would not start.
+    sorted?: Sorted | string
     /// The browser's user agent, for a screen another system words its own way.
     agent?: string
 }
@@ -197,17 +174,23 @@ const options = (page: Page) =>
 
 const menu = (page: Page, name: string) =>
     page.getByRole("combobox", { name }).click()
+// The cog at the end of the footer, whose name says when an update is out.
+const settings = (page: Page) =>
+    page.getByRole("button", { name: /^Help and settings/ }).click()
 
-async function settings(page: Page) {
+/// The question about hidden photos imported earlier, open; then answered.
+async function askToMove(page: Page) {
     await options(page)
-    await page.getByRole("button", { name: "Settings" }).click()
+    await page.getByRole("button", { name: "Move…" }).click()
 }
-
-async function checkForUpdates(page: Page, said: RegExp) {
-    await settings(page)
-    await page.getByRole("button", { name: "Check for updates" }).click()
-    await page.getByText(said).waitFor()
+async function move(page: Page) {
+    await askToMove(page)
+    await page.getByRole("button", { name: "Move", exact: true }).click()
+    await page.getByText(/^(Moved|Nothing was moved)/).waitFor()
 }
+/// A folder that takes the Hidden album, and puts it here.
+const taking = (hiddenPlace: Place, layout = "{taken:%Y}/{taken:%m}/{name}") =>
+    imported({ takes: [...EVERYTHING, "hidden"], hiddenPlace, layout })
 
 async function choose(page: Page, name: string, item: string) {
     await menu(page, name)
@@ -243,7 +226,7 @@ const STATES: State[] = [
         { agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
     ),
     state("setup-folder-suggested", "Phone ready, ~/Pictures/iPhone offered", {
-        folder: { folder: "unset", suggested: "/Users/anna/Pictures/iPhone" },
+        folder: { folder: "unset", suggested: "~/Pictures/iPhone" },
         roll: null,
     }),
     state(
@@ -252,7 +235,7 @@ const STATES: State[] = [
         {
             folder: {
                 folder: "unset",
-                suggested: "/Users/anna/Pictures/iPhone",
+                suggested: "~/Pictures/iPhone",
             },
             roll: null,
         },
@@ -263,7 +246,7 @@ const STATES: State[] = [
         roll: null,
     }),
     state("setup-folder-opening", "The chosen folder is being read", {
-        folder: { folder: "opening" },
+        folder: { folder: "opening", path: "~/Pictures/iPhone" },
         roll: null,
     }),
     state("setup-folder-broken", "The chosen folder cannot be used", {
@@ -331,9 +314,10 @@ const STATES: State[] = [
     state("prompt-roll-locked", "A trusted iPhone, locked", {
         roll: {
             roll: "reading",
+            phase: "counting",
             seen: 0,
             latest: null,
-            failed: "the device is locked",
+            failed: { need: "unlock" },
         },
     }),
 
@@ -341,10 +325,12 @@ const STATES: State[] = [
     state("counting-start", "Before the first file is found", { roll: null }),
     state(
         "counting",
-        "",
+        "In a folder that takes the Hidden album: only then is the photo just found shown",
         {
+            folder: imported({ takes: [...EVERYTHING, "hidden"] }),
             roll: {
                 roll: "reading",
+                phase: "counting",
                 seen: 1284,
                 latest: NEWEST[0]?.path ?? null,
                 failed: null,
@@ -353,17 +339,84 @@ const STATES: State[] = [
         // The photo just found is dealt within a second (DEAL in Sync).
         { act: (page) => page.waitForTimeout(1500) },
     ),
+    state("counting-photos", "Photos is still being read after the count", {
+        roll: {
+            roll: "reading",
+            phase: "reading-photos",
+            seen: 8837,
+            latest: null,
+            failed: null,
+        },
+    }),
+    state(
+        "counting-hidden-off",
+        "Turning Hidden off removes previews already dealt during a scan",
+        {
+            folder: imported({ takes: [...EVERYTHING, "hidden"] }),
+            roll: {
+                roll: "reading",
+                phase: "counting",
+                seen: 100,
+                latest: NEWEST[0]!.path,
+                failed: null,
+            },
+        },
+        {
+            act: async (page) => {
+                await page.emulateMedia({ reducedMotion: "no-preference" })
+                const preview = page.locator("[data-art] img").first()
+                await preview.waitFor({ timeout: 5000 })
+                await page.evaluate(
+                    (flow) => (window as any).__emit("flow", flow),
+                    {
+                        ...base,
+                        roll: {
+                            roll: "reading",
+                            phase: "counting",
+                            seen: 200,
+                            latest: null,
+                            failed: null,
+                        },
+                    },
+                )
+                await preview.waitFor({ state: "detached", timeout: 3000 })
+                await page.emulateMedia({ reducedMotion: "reduce" })
+            },
+        },
+    ),
+    state("counting-edits", "The count holds while edits are checked", {
+        roll: {
+            roll: "reading",
+            phase: "checking-edits",
+            seen: 8837,
+            latest: null,
+            failed: null,
+        },
+    }),
     state("current-first", "Up to date, never imported here", {
         roll: done(4210, 0),
-        folder: folder({ lastImport: null }),
+        folder: imported({ lastImport: null }),
     }),
     state("current", "Up to date, last import today", {
         roll: done(4210, 0),
-        folder: folder({ lastImport: Math.floor(Date.now() / 1000) - 3600 }),
+        folder: imported({ lastImport: Math.floor(Date.now() / 1000) - 3600 }),
     }),
 
     // Ready.
     state("ready", "", {}),
+    state("favorites-ready", "Favorites within the chosen dates", {
+        favoritesOnly: true,
+        range: { range: "last", days: 30 },
+        roll: done(94, 37),
+    }),
+    state("favorites-empty", "No favorites in the selection", {
+        favoritesOnly: true,
+        roll: { ...done(0, 0), all: { ...batch(0), newest: [] } },
+    }),
+    state("favorites-unread", "Favorites could not be read on a repeat scan", {
+        favoritesOnly: true,
+        roll: { ...done(0, 0), favoritesAvailable: false },
+    }),
     state("ready-one", "One photo", {
         roll: done(4210, 1, NEWEST.slice(0, 1)),
     }),
@@ -396,14 +449,153 @@ const STATES: State[] = [
         },
     ),
     state("ready-full-disk", "The warning that comes first", {
-        folder: folder({ free: 120e6 }),
+        folder: imported({ free: 120e6 }),
     }),
-    state("ready-network", "", { folder: folder({ network: true }) }),
-    state("ready-undated", "Photos' dates could not be read", {
-        roll: { ...done(4210, 312), undated: true },
+    state("ready-network", "", { folder: imported({ network: true }) }),
+    state("ready-update", "A newer Rollport is out: a dot on the cog", {
+        updates: { check: true, newer: { version: "0.3.0", stage: "offered" } },
     }),
+    state(
+        "ready-update-menu",
+        "The menu offers it",
+        {
+            updates: {
+                check: true,
+                newer: { version: "0.3.0", stage: "offered" },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-update-downloading-menu",
+        "Downloading: how far, and Cancel",
+        {
+            updates: {
+                check: true,
+                newer: {
+                    version: "0.3.0",
+                    stage: "downloading",
+                    got: 8_400_000,
+                    total: 21_300_000,
+                },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-update-downloading-unknown-menu",
+        "Downloading, the size not known",
+        {
+            updates: {
+                check: true,
+                newer: {
+                    version: "0.3.0",
+                    stage: "downloading",
+                    got: 8_400_000,
+                    total: null,
+                },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-updating-menu",
+        "The click downloads and installs it",
+        {
+            updates: {
+                check: true,
+                newer: { version: "0.3.0", stage: "installing" },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-updating",
+        "Installing: Import waits, since the restart would end a copy",
+        {
+            updates: {
+                check: true,
+                newer: { version: "0.3.0", stage: "installing" },
+            },
+        },
+    ),
+    state(
+        "ready-update-download-menu",
+        "A copy that does not update itself, such as the portable .exe",
+        {
+            updates: {
+                check: true,
+                newer: { version: "0.3.0", stage: "manual", reason: null },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-update-retry-menu",
+        "The download failed: no connection, try again",
+        {
+            updates: {
+                check: true,
+                newer: {
+                    version: "0.3.0",
+                    stage: "retry",
+                    reason: "No connection",
+                },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-update-failed-menu",
+        "The install failed: the download page instead",
+        {
+            updates: {
+                check: true,
+                newer: {
+                    version: "0.3.0",
+                    stage: "manual",
+                    reason: "Could not install",
+                },
+            },
+        },
+        { act: settings },
+    ),
+    state(
+        "ready-short-undated",
+        "Not enough space, and Photos could not be read",
+        {
+            folder: imported({ free: 120e6, takes: [...EVERYTHING, "hidden"] }),
+            roll: { ...done(4210, 312), undated: true },
+        },
+    ),
+    state(
+        "ready-undated",
+        "Photos' dates could not be read, in a folder that takes the Hidden album",
+        {
+            folder: imported({ takes: [...EVERYTHING, "hidden"] }),
+            roll: { ...done(4210, 312), undated: true },
+        },
+    ),
+    state("ready-missed", "Two edits could not be read", {
+        roll: { ...done(4210, 312), missed: 2 },
+    }),
+    state(
+        "current-unseen",
+        "Nothing new, but Photos could not be read: not Up to date",
+        {
+            folder: imported({ takes: [...EVERYTHING, "hidden"] }),
+            roll: { ...done(4210, 0), undated: true },
+        },
+    ),
+    state(
+        "hidden-unknown",
+        "Photos could not be read, so the hidden photos are not known",
+        {
+            roll: { ...done(4210, 312, []), undated: true },
+        },
+    ),
     state("ready-full-network", "A full disk is said before the network", {
-        folder: folder({ free: 120e6, network: true }),
+        folder: imported({ free: 120e6, network: true }),
     }),
     state("ready-two-phones", "The phone pill is a menu", {
         source: listed(iphone, other),
@@ -413,7 +605,7 @@ const STATES: State[] = [
         "The footer says the range and the media types",
         {
             range: { range: "between", from: "2026-06-01", to: "2026-08-31" },
-            folder: folder({
+            folder: imported({
                 takes: ["photos", "livePhotos", "screenshots"],
             }),
             // What Rust counts with them: photos only, from those days.
@@ -435,13 +627,13 @@ const STATES: State[] = [
             ...iphone,
             name: "Anna Katharina’s iPhone 17 Pro Max",
         }),
-        folder: folder({
+        folder: imported({
             path: "/Volumes/Photo Archive 2026/Family/Anna/iPhone imports/September",
         }),
     }),
 
     state("ready-drive", "A folder on a drive with a short name", {
-        folder: folder({
+        folder: imported({
             path: "/Volumes/PHOTOS/Family/iPhone imports/September",
         }),
     }),
@@ -466,7 +658,7 @@ const STATES: State[] = [
             bytes: 451e6,
             totalBytes: 998e6,
             eta: 118,
-            latest: NEWEST[1]?.path ?? null,
+            latest: NEWEST[1] ?? null,
         },
     }),
 
@@ -485,6 +677,7 @@ const STATES: State[] = [
         "Phone here, what is left is still being counted",
         finished(report(), {
             roll: "reading",
+            phase: "counting",
             seen: 200,
             latest: null,
             failed: null,
@@ -502,14 +695,14 @@ const STATES: State[] = [
     ),
     state("report-full", "Stopped before the disk was too full", {
         ...finished(report({ end: "full", imported: 140 }), done(4210, 172)),
-        folder: folder({ free: 120e6 }),
+        folder: imported({ free: 120e6 }),
     }),
     state("report-full-none", "Not even the first file fit", {
         ...finished(
             report({ end: "full", imported: 0, bytes: 0 }),
             done(4210, 312),
         ),
-        folder: folder({ free: 120e6 }),
+        folder: imported({ free: 120e6 }),
     }),
     state(
         "report-stopped-none",
@@ -532,7 +725,8 @@ const STATES: State[] = [
         "Connected again, what is left is still being counted",
         finished(report({ end: "unplugged", imported: 140 }), {
             roll: "reading",
-            seen: 200,
+            phase: "checking-edits",
+            seen: 8837,
             latest: null,
             failed: null,
         }),
@@ -546,9 +740,10 @@ const STATES: State[] = [
         "Connected again, but its files cannot be read yet",
         finished(report({ end: "unplugged", imported: 140 }), {
             roll: "reading",
+            phase: "counting",
             seen: 0,
             latest: null,
-            failed: "the iPhone is locked",
+            failed: { need: "unlock" },
         }),
     ),
     state("report-unplugged-other-phone", "Another iPhone is there", {
@@ -609,7 +804,7 @@ const STATES: State[] = [
     state("report-full-unplugged", "Stopped for space, then unplugged", {
         ...finished(report({ end: "full", imported: 140 }), null),
         source: { source: "missing" },
-        folder: folder({ free: 120e6 }),
+        folder: imported({ free: 120e6 }),
     }),
     state(
         "report-folder-broken",
@@ -656,14 +851,7 @@ const STATES: State[] = [
     state(
         "report-failed-locked",
         "Another import holds the folder",
-        finished(
-            report({
-                end: "failed",
-                imported: 0,
-                reason: "Another import is writing into this folder. Import again once it is done.",
-            }),
-            done(4210, 312),
-        ),
+        finished(report({ end: "busy", imported: 0 }), done(4210, 312)),
     ),
     state(
         "report-failed-long-reason",
@@ -682,10 +870,49 @@ const STATES: State[] = [
     // Reached by acting.
     state("options", "The Options popover", {}, { act: options }),
     state(
+        "favorites-before-scan",
+        "Only favorites is available before connecting an iPhone",
+        { source: { source: "missing" }, roll: null },
+        {
+            act: async (page) => {
+                await options(page)
+                await page
+                    .getByRole("checkbox", {
+                        name: "Only favorites",
+                        disabled: false,
+                    })
+                    .waitFor()
+            },
+        },
+    ),
+    state(
+        "favorites-options",
+        "Only favorites, with keyboard focus",
+        {
+            favoritesOnly: true,
+        },
+        {
+            act: async (page) => {
+                await options(page)
+                await page
+                    .getByRole("checkbox", { name: "Only favorites" })
+                    .focus()
+            },
+        },
+    ),
+    state(
+        "favorites-unavailable",
+        "This scan cannot identify favorites",
+        {
+            roll: { ...done(4210, 312), favoritesAvailable: false },
+        },
+        { act: options },
+    ),
+    state(
         "options-menu-kinds",
         "The Media types checklist: no Live Photos, so their videos wait; no screenshots",
         {
-            folder: folder({
+            folder: imported({
                 takes: EVERYTHING.filter(
                     (kind) => kind !== "livePhotos" && kind !== "screenshots",
                 ),
@@ -694,8 +921,85 @@ const STATES: State[] = [
         {
             act: async (page) => {
                 await options(page)
-                await menu(page, "Media types, saved with this folder")
+                await menu(page, "Media types")
             },
+        },
+    ),
+    state(
+        "options-hidden",
+        "The Hidden album goes with the rest",
+        { folder: taking("with") },
+        { act: options },
+    ),
+    ...(["{taken:%Y}/{taken:%m}/{name}", "{name}"] as const).map((layout) =>
+        state(
+            layout === "{name}"
+                ? "options-menu-hidden-flat"
+                : "options-menu-hidden",
+            "Where the Hidden album goes",
+            { folder: taking("inside", layout) },
+            {
+                act: async (page) => {
+                    await options(page)
+                    await menu(page, "Hidden album")
+                },
+            },
+        ),
+    ),
+    state(
+        "options-hidden-earlier",
+        "Hidden photos imported before, some no longer under their names",
+        { folder: taking("folder") },
+        { act: options, earlier: { files: 15, items: 12, lost: 3 } },
+    ),
+    state(
+        "options-hidden-asked",
+        "The question before anything moves",
+        { folder: taking("inside") },
+        { act: askToMove, earlier: { files: 15, items: 12, lost: 0 } },
+    ),
+    state(
+        "options-hidden-moved",
+        "They were moved",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: { files: 15, items: 12, failed: 0, name: "", reason: "" },
+        },
+    ),
+    state(
+        "options-hidden-left",
+        "One would not move, and is where it was",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: {
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            },
+        },
+    ),
+    state(
+        "options-hidden-refused",
+        "Another window imports into the folder",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: "Another import is running. Try again when it finishes.",
+        },
+    ),
+    state(
+        "hidden-apart-unread",
+        "Photos could not be read, in a folder that keeps hidden photos apart",
+        {
+            folder: taking("folder"),
+            roll: { ...done(4210, 312), undated: true },
         },
     ),
     state(
@@ -705,19 +1009,39 @@ const STATES: State[] = [
         {
             act: async (page) => {
                 await options(page)
-                await menu(page, "Date taken, not saved with the folder")
+                await menu(page, "Date taken")
             },
         },
     ),
     state(
         "options-menu",
         "A menu open over the Options",
-        { folder: folder({ frozen: false }) },
+        { folder: imported({ frozen: false }) },
         {
             act: async (page) => {
                 await options(page)
-                await menu(page, "File names, saved with this folder")
+                await menu(page, "File names")
             },
+        },
+    ),
+    state(
+        "ready-settings-menu",
+        "The menu at the end of the footer: help, updates, version",
+        {},
+        {
+            act: settings,
+        },
+    ),
+    state(
+        "setup-settings-menu",
+        "The same menu where there is no bar, the update check off",
+        {
+            folder: { folder: "unset", suggested: "~/Pictures/iPhone" },
+            roll: null,
+            updates: { check: false, newer: null },
+        },
+        {
+            act: settings,
         },
     ),
     state(
@@ -761,7 +1085,7 @@ const STATES: State[] = [
         "options-own-pattern",
         "A folder that has not named files yet: a pattern of your own",
         {
-            folder: folder({
+            folder: imported({
                 frozen: false,
                 layout: "{name}",
             }),
@@ -769,19 +1093,27 @@ const STATES: State[] = [
         {
             act: async (page) => {
                 await options(page)
-                await choose(
-                    page,
-                    "File names, saved with this folder",
-                    "A pattern of your own",
-                )
+                await choose(page, "File names", "A pattern of your own")
             },
         },
+    ),
+    state(
+        "options-saved-pattern",
+        "A pattern of your own, saved, with the name Rust gives an example",
+        {
+            folder: imported({
+                frozen: false,
+                layout: "{taken:%m}/{taken:%Y}/{name}",
+                example: "09/2026/IMG_0001.HEIC",
+            }),
+        },
+        { act: options },
     ),
     state(
         "options-refused-pattern",
         "Rust refuses the pattern and says why",
         {
-            folder: folder({
+            folder: imported({
                 frozen: false,
                 layout: "{name}",
             }),
@@ -791,176 +1123,10 @@ const STATES: State[] = [
             refuse: "Add {name}. Without it, every file gets the same name.",
             act: async (page) => {
                 await options(page)
-                await choose(
-                    page,
-                    "File names, saved with this folder",
-                    "A pattern of your own",
-                )
+                await choose(page, "File names", "A pattern of your own")
                 await page.getByLabel("Naming pattern").fill("{taken:%Y}")
                 await page.getByLabel("Naming pattern").press("Enter")
             },
-        },
-    ),
-    // The Settings, behind the Options.
-    state("settings", "The Settings", {}, { act: settings }),
-    state(
-        "settings-hidden-menu",
-        "What becomes of hidden photos, with year and month folders",
-        {},
-        {
-            act: async (page) => {
-                await settings(page)
-                await menu(page, "Hidden photos, saved with this folder")
-            },
-        },
-    ),
-    state(
-        "settings-hidden-menu-flat",
-        "A naming that makes no folders has one Hidden folder to offer",
-        {
-            folder: folder({
-                layout: "{taken:%Y-%m-%d_%H-%M-%S}_{name}",
-                example: "2026-09-02_15-04-11_IMG_0001.HEIC",
-                hidden: "inside",
-            }),
-        },
-        {
-            act: async (page) => {
-                await settings(page)
-                await menu(page, "Hidden photos, saved with this folder")
-            },
-        },
-    ),
-    state(
-        "settings-hidden-inside",
-        "Hidden photos go to a Hidden folder in each month",
-        { folder: folder({ hidden: "inside" }) },
-        { act: settings },
-    ),
-    state(
-        "settings-hidden-unread",
-        "Photos' record could not be read: nobody knows which are hidden",
-        {
-            roll: { ...done(4210, 312), undated: true },
-            folder: folder({ hidden: "skip" }),
-        },
-        { act: settings },
-    ),
-    state(
-        "settings-info",
-        "An (i) says what its setting does",
-        {},
-        {
-            act: async (page) => {
-                await settings(page)
-                await page
-                    .getByRole("button", { name: "About hidden photos" })
-                    .hover()
-                await page.getByRole("tooltip").waitFor()
-            },
-        },
-    ),
-    state(
-        "settings-info-updates",
-        "The (i) of the updates, opened with the keyboard",
-        {},
-        {
-            act: async (page) => {
-                await settings(page)
-                await page
-                    .getByRole("button", { name: "About updates" })
-                    .focus()
-                await page.keyboard.press("Enter")
-                await page.getByRole("tooltip").waitFor()
-            },
-        },
-    ),
-    state(
-        "settings-update-newest",
-        "Check for updates: this is the newest",
-        {},
-        {
-            release: "v0.1.0",
-            act: (page) => checkForUpdates(page, /is the newest version/),
-        },
-    ),
-    state(
-        "settings-update-newer",
-        "Check for updates: a newer version is out",
-        {},
-        {
-            release: "v0.3.0",
-            act: (page) => checkForUpdates(page, /Version 0\.3\.0 is out/),
-        },
-    ),
-    state(
-        "settings-update-none",
-        "Check for updates: nothing published yet",
-        {},
-        {
-            release: 404,
-            act: (page) =>
-                checkForUpdates(page, /No version has been published/),
-        },
-    ),
-    state(
-        "settings-update-failed",
-        "Check for updates: no answer",
-        {},
-        {
-            release: null,
-            act: (page) => checkForUpdates(page, /Could not check/),
-        },
-    ),
-    state(
-        "settings-advanced",
-        "Advanced settings are shown: a second tab",
-        { advanced: true },
-        { act: settings },
-    ),
-    state(
-        "settings-advanced-tab",
-        "The Advanced tab: the command line",
-        { advanced: true },
-        {
-            act: async (page) => {
-                await settings(page)
-                await page.getByRole("tab", { name: "Advanced" }).click()
-            },
-        },
-    ),
-    state(
-        "settings-advanced-info",
-        "The (i) of the command line",
-        { advanced: true },
-        {
-            act: async (page) => {
-                await settings(page)
-                await page.getByRole("tab", { name: "Advanced" }).click()
-                await page
-                    .getByRole("button", { name: "About the command line" })
-                    .hover()
-                await page.getByRole("tooltip").waitFor()
-            },
-        },
-    ),
-    state(
-        "ready-hidden-unread",
-        "Hidden photos are kept apart and nobody knows which they are: no import",
-        {
-            roll: { ...done(4210, 312), undated: true },
-            folder: folder({ hidden: "folder" }),
-        },
-    ),
-    state(
-        "report-hidden-unread",
-        "Stopped, and what is left cannot be told from hidden photos",
-        {
-            ...finished(report({ end: "stopped", imported: 140 }), {
-                ...done(4210, 172),
-                undated: true,
-            }),
-            folder: folder({ hidden: "skip" }),
         },
     ),
     state(
@@ -987,7 +1153,21 @@ const THEMES = [
 
 /// Runs in the page before the app: the Tauri globals the app calls, answering
 /// from `flow`. Thumbnails come from the site demo's sample photos.
-function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
+function fake({
+    flow,
+    refuse,
+    version,
+    earlier,
+    sorted,
+}: {
+    flow: Flow
+    refuse: string | null
+    version: string
+    earlier: Earlier | null
+    sorted: Sorted | string | null
+}) {
+    /// What is left to move: nothing, once a move has gone through.
+    let left = earlier
     const callbacks = new Map<number, (message: unknown) => void>()
     const listeners = new Map<string, number[]>()
     let next = 1
@@ -998,6 +1178,9 @@ function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
             callbacks.get(id)?.({ event, id, payload }),
         )
 
+    w.__ROLLPORT_VERSION__ = version
+    w.__ROLLPORT_COMMAND__ =
+        "/Applications/Rollport.app/Contents/MacOS/rollport import"
     w.__TAURI_INTERNALS__ = {
         metadata: {
             currentWindow: { label: "main" },
@@ -1040,14 +1223,18 @@ function fake({ flow, refuse }: { flow: Flow; refuse: string | null }) {
                 return args.handler
             }
             if (command === "flow") return flow
-            if (command === "plugin:app|version") return "0.1.0"
             if (command === "set_layout" && refuse) throw refuse
-            if (command === "about")
-                return {
-                    commandLine:
-                        "/Applications/Rollport.app/Contents/MacOS/rollport import",
-                    newest: "http://github.local/releases/latest",
-                }
+            if (command === "hidden_earlier") return left
+            if (command === "sort_hidden") {
+                if (typeof sorted === "string") throw sorted
+                // What moved is no longer there to move; what did not, is.
+                if (sorted)
+                    left =
+                        sorted.failed > 0
+                            ? { files: sorted.failed, items: 1, lost: 0 }
+                            : null
+                return sorted
+            }
             return null
         },
     }
@@ -1081,8 +1268,11 @@ async function overflow(page: Page) {
     })
 }
 
-const only = process.argv[2]
-const states = STATES.filter((s) => !only || s.name.includes(only))
+// Only the states whose names hold one of the words given, or every state.
+const only = process.argv.slice(2)
+const states = STATES.filter(
+    (s) => only.length === 0 || only.some((word) => s.name.includes(word)),
+)
 
 execFileSync("pnpm", ["build"], { cwd: fileURLToPath(root), stdio: "inherit" })
 await rm(out, { recursive: true, force: true })
@@ -1109,6 +1299,9 @@ for (const s of states) {
         await context.addInitScript(fake, {
             flow: s.flow,
             refuse: s.refuse ?? null,
+            earlier: s.earlier ?? null,
+            sorted: s.sorted ?? null,
+            version: app.version,
         })
         await context.route("http://photos.local/**", (route) => {
             const name = new URL(route.request().url()).pathname.slice(1)
@@ -1116,20 +1309,6 @@ for (const s of states) {
                 ? route.fulfill({ path: photos + name })
                 : route.fulfill({ status: 404 })
         })
-        await context.route("http://github.local/**", (route) =>
-            s.release === undefined || s.release === null
-                ? route.abort()
-                : s.release === 404
-                  ? route.fulfill({
-                        status: 404,
-                        json: {},
-                        headers: { "access-control-allow-origin": "*" },
-                    })
-                  : route.fulfill({
-                        json: { tag_name: s.release },
-                        headers: { "access-control-allow-origin": "*" },
-                    }),
-        )
         await context.route("http://app.local/**", (route) => {
             const path = new URL(route.request().url()).pathname
             return route.fulfill({

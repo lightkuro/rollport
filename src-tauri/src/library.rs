@@ -3,23 +3,10 @@ use std::{collections::HashSet, path::Path};
 use crate::{
     Context,
     state::{
-        FolderFacts, Hidden, Media, Range, Settings, Takes, check_layout, default_layout, shown,
-        stored,
+        FolderFacts, Key, Media, Place, Setting, Settings, Takes, check_layout, default_layout,
+        shown, stored,
     },
 };
-
-/// Identity is where it lived on the phone, its size, and the whole second it
-/// last changed — so moving or renaming the local copy afterwards does not
-/// import it again. Whole seconds, because the CLI writes the fraction too.
-pub type Key = (String, u64, i64);
-
-pub fn key(file: &Media) -> Key {
-    (
-        file.path.clone(),
-        file.size,
-        file.mtime.and_utc().timestamp(),
-    )
-}
 
 /// What an import leaves free on the disk. At 0 bytes macOS and the apps
 /// beside us start to fail, and one iPhone video can be over 1 GB.
@@ -52,7 +39,7 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
     // Not a library. Its answers are ours to change until the first import,
     // and nothing has been written into it. A folder the CLI imported into
     // starts with the CLI's names, so the files it holds are found.
-    if !Library::claimed(path)? {
+    let Some(library) = Library::open(path)? else {
         return Ok(FolderFacts {
             settings: Settings {
                 layout: cli_layout(path).map_or_else(default_layout, |layout| shown(&layout)),
@@ -60,28 +47,14 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
             },
             ..plain
         });
-    }
+    };
 
-    let library = Library::open(path)?;
     let (keys, last) = keys(&library)?;
 
     Ok(FolderFacts {
         keys,
         last,
-        settings: Settings {
-            layout: library
-                .setting("layout")?
-                .map_or_else(default_layout, |layout| shown(&layout)),
-            takes: match library.setting("kinds")? {
-                Some(kinds) => Takes::read(&kinds),
-                None => Takes::read_0_1_0(&library.setting("takes")?.unwrap_or_default()),
-            },
-            // One a newer version wrote in words this one does not know is
-            // one the folder has not said, as far as this version can keep it.
-            hidden: library
-                .setting("hidden")?
-                .and_then(|hidden| Hidden::named(&hidden)),
-        },
+        settings: library.settings()?,
         ..plain
     })
 }
@@ -138,26 +111,6 @@ fn keys(library: &Library) -> Result<(HashSet<Key>, Option<i64>), String> {
     Ok((keys, last))
 }
 
-/// The files of this camera roll the folder takes, in the range, and has
-/// not taken yet: with no keys, all it takes. Not the hidden ones where the
-/// folder leaves those on the iPhone.
-pub fn wanted<'a>(
-    media: &'a [Media],
-    takes: Takes,
-    range: Range,
-    keys: &'a HashSet<Key>,
-    hidden: Hidden,
-) -> impl Iterator<Item = &'a Media> {
-    media
-        .iter()
-        .filter(move |file| takes.takes(file))
-        .filter(move |file| !(file.hidden && hidden == Hidden::Skip))
-        // The day it was taken where it was taken: the day the Photos app
-        // shows, and the day the file is named with.
-        .filter(move |file| range.takes(file.taken.date_naive()))
-        .filter(|file| !keys.contains(&key(file)))
-}
-
 /// Whether the folder sits on a network drive. SQLite's WAL mode does not work
 /// over a network file system, so rollport-library.db is kept in its older
 /// journal mode there, and a copy there can fail halfway when the link drops.
@@ -205,29 +158,51 @@ fn on_network(path: &Path) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
-fn on_network(_: &Path) -> bool {
-    false
+/// The same question on Linux, by the file system the folder is on: NFS, or
+/// SMB through any of the kernel's three drivers. A share the desktop mounts
+/// through FUSE (gvfs) looks like any other FUSE disk here.
+#[cfg(target_os = "linux")]
+fn on_network(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    // From linux/magic.h. libc names only the first two.
+    const NFS: u32 = 0x6969;
+    const SMB: u32 = 0x517b;
+    const SMB2: u32 = 0xfe53_4d42;
+    const CIFS: u32 = 0xff53_4d42;
+
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+
+    // SAFETY: `path` ends in NUL, and `info` is read only after statfs filled it.
+    // The type is a signed word whose width differs by architecture; the
+    // magic numbers are its low 32 bits.
+    unsafe {
+        libc::statfs(path.as_ptr(), info.as_mut_ptr()) == 0
+            && [NFS, SMB, SMB2, CIFS].contains(&(info.assume_init().f_type as u32))
+    }
 }
 
 pub struct Library(rusqlite::Connection);
 
 impl Library {
-    /// The folder is a library once rollport-library.db is in it, and not before. A
+    /// Open the folder's library, or None when it is not one: the folder is a
+    /// library once rollport-library.db is in it, and not before. This will
+    /// not bring one into being: choosing a folder in a dialog makes no file
+    /// in it. One that is there is brought up to this schema and version. A
     /// folder that will not say is not called new: that would unfreeze its
     /// naming and write our settings over its own.
-    pub fn claimed(folder: &Path) -> Result<bool, String> {
-        folder
+    pub fn open(folder: &Path) -> Result<Option<Self>, String> {
+        let claimed = folder
             .join("rollport-library.db")
             .try_exists()
-            .doing("cannot read the folder")
-    }
-
-    /// Open an existing library. This will not bring one into being: choosing
-    /// a folder in a dialog makes no file in it. One that is there is brought
-    /// up to this schema and version.
-    pub fn open(folder: &Path) -> Result<Self, String> {
-        Self::connect(folder, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .doing("cannot read the folder")?;
+        if !claimed {
+            return Ok(None);
+        }
+        Self::connect(folder, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map(Some)
     }
 
     /// Open this folder's library, and make it if it is not there yet. Called
@@ -251,8 +226,16 @@ impl Library {
         // WAL needs memory shared between the processes that open the file,
         // which a network file system does not give. The mode is kept in the
         // file, so a library moved onto a share is switched back on open.
-        let mode = if on_network(folder) { "DELETE" } else { "WAL" };
-        let _ = db.pragma_update(None, "journal_mode", mode);
+        // SQLite keeps WAL while another computer has the file open in it,
+        // and the two would then write past each other. A mode that cannot be
+        // set at all, as in a folder only to be read, changes nothing.
+        let network = on_network(folder);
+        let mode = if network { "DELETE" } else { "WAL" };
+        let set =
+            db.pragma_update_and_check(None, "journal_mode", mode, |row| row.get::<_, String>(0));
+        if network && set.is_ok_and(|now| now.eq_ignore_ascii_case("wal")) {
+            return Err("rollport-library.db is open on another computer. Quit Rollport there, then try again.".into());
+        }
 
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -342,6 +325,59 @@ impl Library {
             .doing("cannot read rollport-library.db")
     }
 
+    /// What the folder takes and how it names files, as written down. One
+    /// never written is the built-in default, and a folder from before
+    /// `kinds` keeps the answer 0.1.0 wrote under `takes`.
+    ///
+    /// A version of this fork before 0.5.0 wrote one answer under `hidden`
+    /// for both whether hidden photos are taken and where they go. It holds
+    /// until a choice is saved here (`settle_hidden`).
+    pub fn settings(&self) -> Result<Settings, String> {
+        let place = self.setting("hiddenPlace")?;
+        let before = match place {
+            Some(_) => None,
+            None => self.setting("hidden")?,
+        };
+        let before = before.as_deref();
+
+        Ok(Settings {
+            layout: self
+                .setting("layout")?
+                .map_or_else(default_layout, |layout| shown(&layout)),
+            takes: match self.setting("kinds")? {
+                Some(kinds) => {
+                    let takes = Takes::read(&kinds);
+                    takes.with_hidden(
+                        takes.hidden() || matches!(before, Some("include" | "folder" | "inside")),
+                    )
+                }
+                None => Takes::read_0_1_0(&self.setting("takes")?.unwrap_or_default()),
+            },
+            // One a newer version wrote in a word this one does not know is
+            // one the folder has not said, as far as this version can keep it.
+            hidden_place: place
+                .as_deref()
+                .or(before)
+                .and_then(Place::named)
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Write the one answer under `hidden` as the two it is now, before a
+    /// choice is saved over either.
+    fn settle_hidden(&self) -> Result<(), String> {
+        if self.setting("hidden")?.is_none() {
+            return Ok(());
+        }
+        let settings = self.settings()?;
+        self.set("kinds", &settings.takes.stored())?;
+        self.set("hiddenPlace", settings.hidden_place.name())?;
+        self.0
+            .execute("DELETE FROM settings WHERE key = 'hidden'", [])
+            .map(|_| ())
+            .doing("cannot write to rollport-library.db")
+    }
+
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         self.0
             .execute(
@@ -352,28 +388,45 @@ impl Library {
             .doing("cannot write to rollport-library.db")
     }
 
-    /// Write the folder's settings down. The layout only while no file has been
-    /// named with it: the count is asked here, not of keys that may be old.
-    pub fn write_settings(&self, settings: &Settings) -> Result<(), String> {
-        self.set("kinds", &settings.takes.stored())?;
+    /// Write the settings a new folder was given in memory, where the library
+    /// has none yet. One already there may be from another window, and stays.
+    pub fn seed_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.settle_hidden()?;
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO settings
+                 VALUES ('kinds', ?1), ('layout', ?2), ('hiddenPlace', ?3)",
+                rusqlite::params![
+                    settings.takes.stored(),
+                    stored(&settings.layout),
+                    settings.hidden_place.name()
+                ],
+            )
+            .map(|_| ())
+            .doing("cannot write to rollport-library.db")
+    }
 
-        // Only an answer somebody gave: a folder that has never said keeps
-        // following the one given on each computer.
-        if let Some(hidden) = settings.hidden {
-            self.set("hidden", hidden.name())?;
+    /// Write one setting down. The layout only while no file has been named
+    /// with it: the count is asked here, not of keys that may be old.
+    pub fn write_setting(&self, setting: &Setting) -> Result<(), String> {
+        self.settle_hidden()?;
+        match setting {
+            Setting::Layout(layout) => {
+                if self.imported()? != 0 {
+                    return Err("Files here are already named this way.".into());
+                }
+                self.set("layout", &stored(layout))
+            }
+            Setting::Takes(takes) => self.set("kinds", &takes.stored()),
+            Setting::HiddenPlace(place) => self.set("hiddenPlace", place.name()),
         }
-
-        if self.imported()? == 0 {
-            self.set("layout", &stored(&settings.layout))?;
-        }
-
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{Range, key, wanted};
 
     fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("rollport-{name}-{}", std::process::id()));
@@ -427,7 +480,7 @@ mod tests {
             )
             .unwrap();
 
-        let (keys, _) = keys(&Library::open(&dir).unwrap()).unwrap();
+        let (keys, _) = keys(&Library::open(&dir).unwrap().unwrap()).unwrap();
         assert!(keys.contains(&key(&file)));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -465,7 +518,7 @@ mod tests {
             .record(&file("/DCIM/100APPLE/IMG_0001.HEIC"))
             .unwrap();
 
-        let (_, last) = keys(&Library::open(&dir).unwrap()).unwrap();
+        let (_, last) = keys(&Library::open(&dir).unwrap().unwrap()).unwrap();
         let now = chrono::Utc::now().timestamp();
         assert!(last.is_some_and(|last| (now - last).abs() < 60));
 
@@ -491,7 +544,7 @@ mod tests {
             .unwrap();
             drop(db);
 
-            let library = Library::open(&dir).unwrap();
+            let library = Library::open(&dir).unwrap().unwrap();
             let stamped: i64 = library
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -512,7 +565,7 @@ mod tests {
             .pragma_update(None, "user_version", 4)
             .unwrap();
 
-        let library = Library::open(&dir).unwrap();
+        let library = Library::open(&dir).unwrap().unwrap();
         let stamped: i64 = library
             .0
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -555,21 +608,25 @@ mod tests {
         let first = Settings {
             layout: "{taken:%Y}/{name}".into(),
             takes: Takes::read_0_1_0("photos"),
-            hidden: None,
+            hidden_place: Place::Folder,
         };
 
-        library.write_settings(&first).unwrap();
+        library.seed_settings(&first).unwrap();
+        library.seed_settings(&Settings::default()).unwrap();
+        assert_eq!(
+            library.setting("layout").unwrap().as_deref(),
+            Some("{mtime:%Y}/{name}")
+        );
         library
             .record(&file("/DCIM/100APPLE/IMG_0001.HEIC"))
             .unwrap();
+        assert!(
+            library
+                .write_setting(&Setting::Layout(default_layout()))
+                .is_err()
+        );
         library
-            .write_settings(&Settings {
-                layout: default_layout(),
-                // Photos only: a lone word 0.1.0 also wrote, with another
-                // meaning there.
-                takes: Takes::read("photos"),
-                hidden: Some(Hidden::Folder),
-            })
+            .write_setting(&Setting::Takes(Takes::read("photos")))
             .unwrap();
 
         let settings = read_folder(&dir).unwrap().settings;
@@ -580,10 +637,6 @@ mod tests {
             Some("{mtime:%Y}/{name}")
         );
         assert_eq!(settings.takes, Takes::read("photos"));
-        // What becomes of hidden photos can change at any time, and is only
-        // there once somebody has said.
-        assert_eq!(first.hidden, None);
-        assert_eq!(settings.hidden, Some(Hidden::Folder));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -611,70 +664,10 @@ mod tests {
             let day = day.parse().unwrap();
             Range::Between { from: day, to: day }
         };
-        let taken = |range| {
-            wanted(
-                &photo,
-                Takes::EVERYTHING,
-                range,
-                &HashSet::new(),
-                Hidden::Include,
-            )
-            .count()
-        };
+        let taken = |range| wanted(&photo, Takes::EVERYTHING, range, &HashSet::new()).count();
 
         assert_eq!(taken(on("2026-09-04")), 1);
         assert_eq!(taken(on("2026-09-03")), 0);
-    }
-
-    /// The folder's answer about hidden photos is kept in it, in a word an
-    /// older version leaves alone; a folder nobody asked has none.
-    #[test]
-    fn a_library_keeps_what_becomes_of_hidden_photos() {
-        let dir = folder("hidden");
-        let library = Library::create(&dir).unwrap();
-
-        library.write_settings(&Settings::default()).unwrap();
-        assert_eq!(library.setting("hidden").unwrap(), None);
-        assert_eq!(read_folder(&dir).unwrap().settings.hidden, None);
-
-        for mode in Hidden::ALL {
-            library
-                .write_settings(&Settings {
-                    hidden: Some(mode),
-                    ..Settings::default()
-                })
-                .unwrap();
-            assert_eq!(read_folder(&dir).unwrap().settings.hidden, Some(mode));
-        }
-        assert_eq!(
-            library.setting("hidden").unwrap().as_deref(),
-            Some("inside")
-        );
-
-        // A word from a newer version is no answer this one can keep.
-        library.set("hidden", "encrypted").unwrap();
-        assert_eq!(read_folder(&dir).unwrap().settings.hidden, None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn hidden_photos_are_left_out_only_where_the_folder_leaves_them() {
-        let media = [
-            file("/DCIM/100APPLE/IMG_0001.HEIC"),
-            Media {
-                hidden: true,
-                ..file("/DCIM/100APPLE/IMG_0002.HEIC")
-            },
-        ];
-        let none = HashSet::new();
-        let taken =
-            |hidden| wanted(&media, Takes::EVERYTHING, Range::Everything, &none, hidden).count();
-
-        assert_eq!(taken(Hidden::Include), 2);
-        assert_eq!(taken(Hidden::Folder), 2);
-        assert_eq!(taken(Hidden::Inside), 2);
-        assert_eq!(taken(Hidden::Skip), 1);
     }
 
     #[test]
@@ -686,15 +679,9 @@ mod tests {
         ];
         let keys = HashSet::from([key(&media[1])]);
 
-        let new: Vec<_> = wanted(
-            &media,
-            Takes::EVERYTHING,
-            Range::Everything,
-            &keys,
-            Hidden::Include,
-        )
-        .map(|file| file.path.as_str())
-        .collect();
+        let new: Vec<_> = wanted(&media, Takes::EVERYTHING, Range::Everything, &keys)
+            .map(|file| file.path.as_str())
+            .collect();
         assert_eq!(
             new,
             [
@@ -702,5 +689,50 @@ mod tests {
                 "/DCIM/100APPLE/IMG_0003.HEIC"
             ]
         );
+    }
+
+    /// Where hidden photos go is kept in the folder. The one answer an
+    /// earlier version of this fork wrote is still understood, until a choice
+    /// is saved over it: then it is the two answers it is now.
+    #[test]
+    fn a_folder_keeps_where_hidden_photos_go() {
+        let dir = folder("place");
+        let library = Library::create(&dir).unwrap();
+        library.seed_settings(&Settings::default()).unwrap();
+        let said = |library: &Library| {
+            let settings = library.settings().unwrap();
+            (settings.takes.hidden(), settings.hidden_place)
+        };
+        assert_eq!(said(&library), (false, Place::With));
+        library
+            .write_setting(&Setting::HiddenPlace(Place::Inside))
+            .unwrap();
+        assert_eq!(said(&library), (false, Place::Inside));
+
+        for (before, now) in [
+            ("include", (true, Place::With)),
+            ("skip", (false, Place::With)),
+            ("folder", (true, Place::Folder)),
+            ("inside", (true, Place::Inside)),
+        ] {
+            let library = Library::create(&dir).unwrap();
+            library
+                .0
+                .execute_batch("DELETE FROM settings WHERE key = 'hiddenPlace'")
+                .unwrap();
+            library.set("kinds", "photos,videos").unwrap();
+            library.set("hidden", before).unwrap();
+            assert_eq!(said(&library), now, "{before}");
+
+            // Written as it is now by the next import, and by a choice.
+            library.seed_settings(&Settings::default()).unwrap();
+            assert_eq!(said(&library), now, "{before}");
+            assert_eq!(library.setting("hidden").unwrap(), None);
+            let none = library.settings().unwrap().takes.with_hidden(false);
+            library.write_setting(&Setting::Takes(none)).unwrap();
+            assert_eq!(said(&library), (false, now.1), "{before}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

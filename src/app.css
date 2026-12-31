@@ -33,8 +33,21 @@ body {
 
 /* Every screen's words are centred, and a line of one word under a full one
    reads as a mistake. */
-[data-stage] p {
+[data-stage] :is(h1, p) {
     text-wrap: balance;
+}
+
+/* The highlighted row follows the arrow keys. The dot or tick stays on
+   the saved choice until the person commits a new one. */
+[data-highlighted] {
+    outline: 2px solid var(--sand-11);
+    outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+    [data-highlighted] {
+        outline-color: Highlight;
+    }
 }
 
 /* Increase Contrast, or Reduce Transparency where the webview reports it:
@@ -79,13 +92,29 @@ body {
     }
 }
 
-/* Screen changes (see land() in +page.svelte): quick, and the prints ease
+/* Screen changes (see land() in App.svelte): quick, and the prints ease
    into place rather than spring. */
 ::view-transition-group(*),
 ::view-transition-old(*),
 ::view-transition-new(*) {
     animation-duration: 200ms;
     animation-timing-function: ease-out;
+}
+
+/* Options and the menus are named only to stay above the screen that moves
+   under them (Sync.svelte). They do not change, so they are drawn as they
+   are: a cross-fade of two equal pictures shows them faded in WebKit. */
+::view-transition-old(options-backdrop),
+::view-transition-old(options),
+::view-transition-old(options-menu),
+::view-transition-old(settings-menu) {
+    display: none;
+}
+::view-transition-new(options-backdrop),
+::view-transition-new(options),
+::view-transition-new(options-menu),
+::view-transition-new(settings-menu) {
+    animation: none;
 }
 
 /* A screen change is moved by the view transition alone. */

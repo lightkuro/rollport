@@ -1,5 +1,5 @@
-// The README's clip: the built app with the site demo's fake Rust side, which
-// plays ready, an import and its report by itself. The app sits in a Windows
+// The README's clip: the built app with the site demo's fake Rust side,
+// from ready through an import to its report. The app sits in a Windows
 // 11 window frame with the site's shadow, on a transparent ground, so the clip
 // rests on GitHub's light or dark page; it is recorded once for each scheme.
 // Frames come from Chromium's screencast as PNGs with their times, and
@@ -14,14 +14,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { chromium } from "playwright"
+import pkg from "../package.json" with { type: "json" }
 
 const root = new URL("../", import.meta.url)
-const build = fileURLToPath(new URL("build/", root))
+const build = fileURLToPath(new URL("dist/", root))
 const photos = fileURLToPath(new URL("site/demo/photos/", root))
 const docs = fileURLToPath(new URL("docs/", root))
 
-/// The demo waits this long on the ready screen before it imports; the clip
-/// starts a moment before that and ends once the report has settled.
+/// The recording starts once the prints have settled and ends on the report.
 const IDLE = 5000
 const FROM = IDLE - 1500
 const UNTIL = IDLE + 6000 + 3000
@@ -51,7 +51,9 @@ const fake = stripTypeScriptTypes(
 // document, which does not exist yet for a script that runs before the page.
 const app = (await readFile(build + "index.html", "utf8")).replace(
     "<head>",
-    () => `<head><script>${fake}</script>`,
+    // Rust sets the version; the clip names the app's own.
+    () =>
+        `<head><script>window.__ROLLPORT_VERSION__ = ${JSON.stringify(pkg.version)};${fake}</script>`,
 )
 
 // The frame as site/src/components/Window.astro draws Windows 11: the title on
@@ -135,7 +137,7 @@ async function record(scheme: "light" | "dark", out: string) {
         colorScheme: scheme,
         reducedMotion: "no-preference",
     })
-    // The fake's photo paths are relative to the app's page, under /app/.
+    // The app's files and the fake's photo paths are relative to its page, under /app/.
     await page.route("http://app.local/**", (route) => {
         const path = new URL(route.request().url()).pathname
         if (path === "/")
@@ -145,7 +147,7 @@ async function record(scheme: "light" | "dark", out: string) {
         const photo = path.indexOf("/photos/")
         if (photo >= 0)
             return route.fulfill({ path: photos + path.slice(photo + 8) })
-        return route.fulfill({ path: build + path })
+        return route.fulfill({ path: build + path.replace(/^\/app\//, "/") })
     })
 
     const shots: { file: string; at: number }[] = []
@@ -172,8 +174,17 @@ async function record(scheme: "light" | "dark", out: string) {
 
     await page.goto("http://app.local/")
     start = Date.now()
+    // The screencast sends one frame when it starts, then only changes.
+    // Start on the settled window so the clip holds on Import before the click.
+    await page.waitForTimeout(FROM)
     await cdp.send("Page.startScreencast", { format: "png", everyNthFrame: 1 })
-    await page.waitForTimeout(UNTIL + 500)
+    await page.waitForTimeout(IDLE - FROM)
+    // Keep the pointer off the button so Stop does not look hovered.
+    await page
+        .frameLocator("iframe")
+        .getByRole("button", { name: /^Import/ })
+        .dispatchEvent("click")
+    await page.waitForTimeout(UNTIL - IDLE + 500)
     await cdp.send("Page.stopScreencast")
     await page.close()
 

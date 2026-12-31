@@ -1,16 +1,34 @@
 <script lang="ts">
-    import { invoke } from "@tauri-apps/api/core"
     import { listen } from "@tauri-apps/api/event"
     import { getCurrentWebview } from "@tauri-apps/api/webview"
+    import { BitsConfig } from "bits-ui"
     import { tick } from "svelte"
     import { prefersReducedMotion } from "svelte/motion"
     import { fade } from "svelte/transition"
     import FolderInput from "@lucide/svelte/icons/folder-input"
-    import Setup from "$lib/components/Setup.svelte"
-    import Sync from "$lib/components/Sync.svelte"
-    import { QUIET, count, mac, screen, size, tell, type Flow } from "$lib/flow"
+    import Setup from "./lib/components/Setup.svelte"
+    import Sync from "./lib/components/Sync.svelte"
+    import {
+        ICLOUD,
+        QUIET,
+        SCAN,
+        ask,
+        count,
+        mac,
+        screen,
+        size,
+        tell,
+        type Commands,
+        type Flow,
+    } from "./lib/flow"
 
-    let flow = $state<Flow>(QUIET)
+    // Only ever replaced, never changed in place: the window keeps no truth
+    // of its own.
+    let flow = $state.raw<Flow>(QUIET)
+
+    /// A flow has come from Rust. Until then QUIET is made up, and the first
+    /// real screen lands without a transition from it.
+    let arrived = false
 
     /// Where WebKitGTK aborts on a view transition; Rust says so before the
     /// page runs (lib.rs).
@@ -28,6 +46,12 @@
     /// change: the prints slide to their new place and the rest cross-fades.
     /// Progress within a screen lands as it is, many times a second.
     function land(next: Flow) {
+        if (!arrived) {
+            arrived = true
+            flow = next
+            return
+        }
+
         // A transition on its way lands the newest flow, not the one that
         // started it: a later one must not be undone by an earlier.
         if (pending) {
@@ -51,20 +75,35 @@
         // own glide (Sync.svelte) would move it a second time underneath.
         const root = document.documentElement
         root.classList.add("switching")
-        document
-            .startViewTransition(async () => {
-                flow = pending ?? next
-                pending = null
-                await tick()
-            })
-            .finished.finally(() => root.classList.remove("switching"))
+        const transition = document.startViewTransition(async () => {
+            flow = pending ?? next
+            pending = null
+            await tick()
+        })
+        latest = transition
+        // A later transition skips this one, and keeps the class until it
+        // ends itself.
+        transition.finished.finally(() => {
+            if (latest === transition) root.classList.remove("switching")
+        })
     }
+
+    /// The last view transition started.
+    let latest: ViewTransition | null = null
 
     /// The newest flow while a view transition waits to draw it.
     let pending: Flow | null = null
 
     /// What had keyboard focus before the screen last changed.
     let focused: Element | null = null
+
+    /// The screen's name, and the one before this flow.
+    const named = $derived(view.screen)
+    let before: string | null = null
+
+    /// The stage holds the focus because the screen had no main button to
+    /// give it to yet, such as a greyed Continue.
+    let parked = false
 
     $effect.pre(() => {
         void view
@@ -77,17 +116,28 @@
     // when it has none. Focus that is elsewhere is left where it is.
     $effect(() => {
         void view
+        const changed = named !== before
+        before = named
         if (!focused) return
-        if (focused.isConnected && !focused.hasAttribute("data-stage")) return
+        // A click on the stage's empty space focuses the stage; that is not
+        // lost focus unless the screen around it changed, or the stage was
+        // only holding it until the main button could take it.
+        const onStage = focused.hasAttribute("data-stage")
+        const lost = !focused.isConnected || (onStage && (changed || parked))
+        if (!lost) {
+            // Moved by the person: a later click on the stage is theirs.
+            if (!onStage) parked = false
+            return
+        }
 
         const stage = document.querySelector<HTMLElement>("[data-stage]")
-        // A greyed button cannot take the focus, and it would stay nowhere.
-        const target =
-            stage?.querySelector<HTMLElement>(".btn-main:not(:disabled)") ??
-            stage?.querySelector<HTMLElement>("button:not(:disabled)") ??
-            stage
-
-        target?.focus()
+        // A greyed button cannot take the focus. Nor does a link such as
+        // Copy details, where Enter would do something else than go on.
+        const main = stage?.querySelector<HTMLElement>(
+            ":is(.btn-main, [data-action]):not(:disabled)",
+        )
+        parked = !main
+        ;(main ?? stage)?.focus()
     })
 
     /// Parts of what the screen says, each a sentence, the empty ones left out.
@@ -109,28 +159,39 @@
                     view.said.detail,
                     view.said.reason,
                 )
-            // Every ten per cent, and nothing else: the time left changes
-            // with the minute and would be read out each time.
+            // Progress counts retries and skipped files. Only the report
+            // knows how many photos were imported.
             case "importing":
-                return `${Math.floor(view.percent / 10) * 10}% imported`
+                return view.percent === 100
+                    ? "Finishing the import."
+                    : `Import in progress, ${Math.floor(view.percent / 10) * 10}%.`
             // "312 photos and videos, 4.1 GB to import": the big number
             // alone would run into its caption.
             case "ready":
                 return sentences(
+                    flow.favoritesOnly ? "Only favorites" : null,
                     `${count(view.items)} ${view.items === 1 ? "photo or video" : "photos and videos"}, ${size(view.bytes)} to import`,
-                    view.warning?.text,
+                    // When an update blocks Import, the footer already
+                    // announces the restart on every screen.
+                    view.blocked ? null : view.warning?.text,
                 )
             case "done":
                 return sentences(
                     view.title,
                     view.detail,
                     view.reason,
+                    view.badge === "done" ? ICLOUD : null,
                     view.after,
                 )
             case "current":
-                return sentences("Up to date", view.detail)
+                return sentences(
+                    flow.favoritesOnly ? "Favorites up to date" : "Up to date",
+                    view.detail,
+                    ICLOUD,
+                )
+            // Once per phase, without announcing each new count.
             case "counting":
-                return ""
+                return SCAN[view.phase]
         }
     })
 
@@ -147,9 +208,13 @@
 
         if (!event.ctrlKey) return
 
-        const step = { "=": "in", "+": "in", "-": "out", "0": "actual" }[
-            event.key
-        ]
+        const steps: Record<string, Commands["zoom"]["step"]> = {
+            "=": "in",
+            "+": "in",
+            "-": "out",
+            "0": "actual",
+        }
+        const step = steps[event.key]
 
         if (!step) return
 
@@ -203,11 +268,11 @@
                 land(event.payload)
             }),
         )
-            .then(() => invoke<Flow>("flow"))
+            .then(() => ask<"flow", Flow>("flow"))
             .then((first) => {
                 // Rust worked that answer out before it published anything that
                 // landed while it was on its way here. The newer one wins.
-                if (!heard) flow = first
+                if (!heard) land(first)
             })
             .catch((e) => console.error("flow", e))
 
@@ -220,12 +285,16 @@
 
 <svelte:window onkeydown={keys} onclickcapture={once} onkeydowncapture={once} />
 
-<main class="flex h-full cursor-default flex-col text-sm select-none">
-    {#if view.screen === "setup"}
-        <Setup {view} />
-    {:else if flow.folder.folder === "known"}
-        <Sync {view} {flow} folder={flow.folder} />
-    {/if}
+<!-- The window has one size, set in tauri.conf.json, and every screen fills
+     it: a window that fits each screen jumps as the screens change. -->
+<main class="flex h-screen cursor-default flex-col text-sm select-none">
+    <BitsConfig defaultPortalTo="body > main">
+        {#if view.screen === "setup"}
+            <Setup {view} updates={flow.updates} />
+        {:else if flow.folder.folder === "known"}
+            <Sync {view} {flow} folder={flow.folder} />
+        {/if}
+    </BitsConfig>
 
     <p aria-live="polite" class="sr-only">{announcement}</p>
 
@@ -249,8 +318,8 @@
                     class="text-ink"
                 />
                 <p class="text-sm font-semibold">Drop a folder</p>
-                <p class="text-muted">
-                    Photos and videos are imported into it.
+                <p class="text-center text-balance text-muted">
+                    Rollport imports photos and videos into this folder.
                 </p>
             </div>
         </div>

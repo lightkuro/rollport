@@ -21,7 +21,7 @@ use idevice::{
 };
 use tauri::AppHandle;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::mpsc::UnboundedSender,
     task::{AbortHandle, JoinSet},
 };
@@ -32,8 +32,8 @@ use crate::{
     library::{Library, room},
     said,
     state::{
-        Batch, Device, Devices, End, Hidden, Kind, MUTATIONS, Media, Need, Progress, Report,
-        Settings, Trouble, check_name, here, portable, render,
+        Batch, Device, Devices, End, Kind, MUTATIONS, Media, Need, Phase, Place, Print, Progress,
+        Report, Settings, Trouble, Walked, check_name, extension, here, portable, render, stem,
     },
     with,
 };
@@ -61,12 +61,50 @@ async fn within<T, E: std::fmt::Display>(
 ) -> Result<T, String> {
     match tokio::time::timeout(PATIENCE, call).await {
         Ok(answered) => answered.doing(what),
-        Err(_) => Err(format!("{what}: the iPhone stopped responding")),
+        Err(_) => Err(format!("{what}: no answer in time")),
+    }
+}
+
+/// The same, for opening a service, which a locked phone refuses: then the
+/// answer is to unlock it, which the window asks for calmly. Questions on a
+/// connection that is open never say the phone is locked; see `walk`.
+async fn asked<T>(
+    what: &str,
+    call: impl Future<Output = Result<T, IdeviceError>>,
+) -> Result<T, Need> {
+    match tokio::time::timeout(PATIENCE, call).await {
+        Ok(answered) => answered.map_err(|e| refusal(what, e)),
+        Err(_) => Err(format!("{what}: no answer in time").into()),
+    }
+}
+
+/// Why a question about one file beside /DCIM went unanswered. A silent
+/// phone would keep every later question waiting as long; a refusal is this
+/// file's.
+#[derive(Debug)]
+enum Fault {
+    Silent(String),
+    Refused(String),
+}
+
+impl From<Fault> for Need {
+    fn from(fault: Fault) -> Need {
+        match fault {
+            Fault::Silent(reason) | Fault::Refused(reason) => Need::Failed { reason },
+        }
+    }
+}
+
+/// What a refusal asks of the person.
+fn refusal(what: &str, e: IdeviceError) -> Need {
+    match e {
+        IdeviceError::PasswordProtected | IdeviceError::DeviceLocked => Need::Unlock,
+        e => format!("{what}: {e}").into(),
     }
 }
 
 /// An AFC connection to one phone's filesystem, over usbmuxd.
-pub async fn files_of(udid: &str) -> Result<AfcClient, String> {
+pub async fn files_of(udid: &str) -> Result<AfcClient, Need> {
     let addr = UsbmuxdAddr::from_env_var().doing("bad usbmuxd address")?;
 
     let mut muxer = within("usbmuxd is unreachable", addr.connect(0)).await?;
@@ -81,18 +119,18 @@ pub async fn files_of(udid: &str) -> Result<AfcClient, String> {
     let device = listed
         .into_iter()
         .find(|device| device.udid == udid && device.connection_type == Connection::Usb)
-        .ok_or_else(|| "the iPhone is no longer connected".to_string())?;
+        .ok_or("the iPhone is no longer connected".to_string())?;
 
     let provider = device.to_provider(addr, "rollport");
 
-    within("AFC refused the connection", AfcClient::connect(&provider)).await
+    asked("AFC refused the connection", AfcClient::connect(&provider)).await
 }
 
 /// The phone's own thumbnail of one camera-roll file: a small JPEG iOS keeps
 /// ready. Most files have one; the newest few may not yet, and a Live
 /// Photo's clip never does.
 pub async fn thumbnail(udid: &str, path: &str) -> Result<Vec<u8>, String> {
-    let mut afc = files_of(udid).await?;
+    let mut afc = files_of(udid).await.map_err(|need| need.to_string())?;
     let place = format!("/PhotoData/Thumbnails/V2{path}/5005.JPG");
 
     let mut file = within("no thumbnail", afc.open(place, AfcFopenMode::RdOnly)).await?;
@@ -109,148 +147,233 @@ pub async fn thumbnail(udid: &str, path: &str) -> Result<Vec<u8>, String> {
 /// keeps under /PhotoData, with what each weighs and when it was taken.
 /// Photos' own record is read over a second connection while the walk runs:
 /// the walk waits on round trips, the copy of the database on bandwidth.
-/// Also why the files are undated, when Photos' record could not be read.
-pub async fn walk(
-    app: &AppHandle,
-    udid: &str,
-    ticket: u64,
-) -> Result<(Vec<Media>, Option<String>), String> {
+/// Also whether Photos identified favorites, why the files are undated, and
+/// how many edits and originals could not be read.
+pub async fn walk(app: &AppHandle, udid: &str, ticket: u64) -> Result<Walked, Need> {
     // A walk that failed or was replaced has no use for the dates, and the
     // database is hundreds of megabytes on the same cable.
     let failed = AtomicBool::new(false);
-    let wanted = || !failed.load(Ordering::Relaxed) && crate::lock(app).reading(ticket).is_some();
+    let wanted =
+        || !failed.load(Ordering::Relaxed) && crate::peek(app, |state| state.reads(ticket));
+    let started = Instant::now();
+    let mut copied = Pulled::default();
+    let photos_done = AtomicBool::new(false);
 
-    let (walked, known) = tokio::join!(
+    let ((walked, walking), (known, dating)) = tokio::join!(
         async {
             let walked = walk_dcim(app, udid, ticket).await;
+            let walking = started.elapsed();
             failed.store(walked.is_err(), Ordering::Relaxed);
-            walked
+            if let Ok(files) = &walked
+                && !photos_done.load(Ordering::Relaxed)
+            {
+                with(app, |state| {
+                    state.roll_seen(ticket, files.len(), None, Phase::ReadingPhotos)
+                });
+            }
+            (walked, walking)
         },
-        photos(udid, ticket, &wanted)
-    );
-    let mut media = walked?;
-
-    let mut edited = HashSet::new();
-    let mut kept = Vec::new();
-    let undated = match known {
-        Ok(known) => {
-            settle(&mut media, &known);
-            kept = known
-                .iter()
-                .filter_map(|(path, known)| match known {
-                    Known::Kept {
-                        taken,
-                        kind,
-                        name,
-                        hidden,
-                    } => Some(Media {
-                        path: path.clone(),
-                        name: name.clone(),
-                        size: 0,
-                        mtime: chrono::NaiveDateTime::default(),
-                        taken: *taken,
-                        kind: kind.unwrap_or(Kind::of(name)),
-                        hidden: *hidden,
-                    }),
-                    _ => None,
-                })
-                .collect();
-            edited = media
-                .iter()
-                .filter(|file| {
-                    matches!(
-                        known.get(&file.path),
-                        Some(Known::Taken { edited: true, .. })
-                    )
-                })
-                .map(|file| file.path.clone())
-                .collect();
-            None
+        async {
+            let known = photos(udid, ticket, &wanted, &mut copied).await;
+            photos_done.store(true, Ordering::Relaxed);
+            (known, started.elapsed())
         }
+    );
+    // Only opening a connection says the phone is locked: a question on one
+    // that is open just fails. So a part that failed asks once more whether
+    // it was a lock, and then the roll is read again once the phone opens,
+    // with its dates, edits and all.
+    let locked = || async { matches!(files_of(udid).await, Err(Need::Unlock)) };
+    let mut media = match walked {
+        Err(Need::Failed { .. }) if locked().await => return Err(Need::Unlock),
+        walked => walked?,
+    };
+
+    // Keep counting what was found in /DCIM even after Photos rules files out.
+    let seen = media.len();
+    let (undated, favorites_available) = match &known {
+        Ok((known, available)) => {
+            settle(&mut media, known);
+            (None, *available)
+        }
+        Err(Need::Unlock) => return Err(Need::Unlock),
+        Err(_) if locked().await => return Err(Need::Unlock),
         Err(reason) => {
             crate::note(
                 app,
                 &format!("dating files by when they were written: {reason}"),
             );
-            Some(reason)
+            (Some(reason.to_string()), false)
         }
     };
 
-    mark_live_videos(&mut media);
+    let known = known.as_ref().ok().map(|(files, _)| files);
+    mark_live_videos(&mut media, known);
 
     // Edits and iCloud's originals are files of their own outside /DCIM.
-    // Without them the import still stands, and a later one takes them.
-    if !edited.is_empty() || !kept.is_empty() {
-        match beside(udid, &media, &edited, kept, &wanted).await {
-            Ok(found) => media.extend(found),
-            Err(reason) => crate::note(
+    // Without them the import still stands, and a later one takes them; the
+    // window says how many it missed, so it never calls the folder up to date.
+    let mut missed = 0;
+    if let Some(known) = known {
+        let checking = || {
+            with(app, |state| {
+                state.roll_seen(ticket, seen, None, Phase::CheckingEdits)
+            })
+        };
+        let (found, unread, why) = beside(udid, &media, known, &wanted, checking).await?;
+        if unread > 0 && locked().await {
+            return Err(Need::Unlock);
+        }
+        if let Some(reason) = why {
+            crate::note(
                 app,
                 &format!("cannot read the edits or iCloud's originals: {reason}"),
-            ),
+            );
         }
+        media.extend(found);
+        missed = unread;
     }
 
-    Ok((media, undated))
+    // How long each part took, so a slow reading can be told apart in a log,
+    // and which files it found, so two readings of one phone can be compared.
+    let identity = {
+        let mut keys: Vec<_> = media
+            .iter()
+            .map(|file| (&file.path, file.size, file.mtime))
+            .collect();
+        keys.sort();
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&keys, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    };
+    crate::note(
+        app,
+        &format!(
+            "read {} files ({identity:016x}): the walk {:.1}s, Photos.sqlite {} MB in {:.1}s and {} tries, all {:.1}s, {missed} edits or originals unreadable",
+            media.len(),
+            walking.as_secs_f64(),
+            copied.bytes >> 20,
+            dating.as_secs_f64(),
+            copied.tries,
+            started.elapsed().as_secs_f64(),
+        ),
+    );
+
+    Ok(Walked {
+        media,
+        undated,
+        missed,
+        favorites_available,
+    })
 }
 
 /// What `call` answers, or None when the file or folder is not on the phone.
-/// Any other error, such as a locked phone, is an error.
+/// Any other error is an error.
 async fn if_there<T>(
     what: &str,
     call: impl Future<Output = Result<T, IdeviceError>>,
-) -> Result<Option<T>, String> {
-    within(what, async {
-        match call.await {
-            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(None),
-            answered => answered.map(Some),
-        }
-    })
-    .await
+) -> Result<Option<T>, Fault> {
+    match tokio::time::timeout(PATIENCE, call).await {
+        Err(_) => Err(Fault::Silent(format!("{what}: no answer in time"))),
+        Ok(Err(IdeviceError::Afc(AfcError::ObjectNotFound))) => Ok(None),
+        Ok(answered) => answered
+            .map(Some)
+            .map_err(|e| Fault::Refused(format!("{what}: {e}"))),
+    }
 }
 
 /// Photos' render of each edited file, and the originals iCloud keeps on the
 /// phone, as far as they are there yet: Photos lists an edit before it is
-/// rendered, and an original before its file has arrived.
+/// rendered, and an original before its file has arrived. Also how many could
+/// not be read, and why, when the phone stopped answering: what was found by
+/// then stands, and the rest go unasked. Only a locked phone is an error.
 async fn beside(
     udid: &str,
     media: &[Media],
-    edited: &HashSet<String>,
-    kept: Vec<Media>,
-    wanted: &impl Fn() -> bool,
-) -> Result<Vec<Media>, String> {
-    let mut afc = files_of(udid).await?;
-    let mut found = Vec::new();
-
-    for original in media.iter().filter(|file| edited.contains(&file.path)) {
-        if !wanted() {
-            return Ok(Vec::new());
-        }
-        found.extend(edits(&mut afc, original).await?);
+    known: &HashMap<String, Known>,
+    wanted: &(dyn Fn() -> bool + Sync),
+    checking: impl FnOnce() -> bool,
+) -> Result<(Vec<Media>, usize, Option<String>), Need> {
+    let edited: Vec<&Media> = media
+        .iter()
+        .filter(|file| {
+            matches!(
+                known.get(&file.path),
+                Some(Known::Taken { edited: true, .. })
+            )
+        })
+        .collect();
+    let kept: Vec<(&String, &Known)> = known
+        .iter()
+        .filter(|(_, known)| matches!(known, Known::Kept { .. }))
+        .collect();
+    // Those not yet answered.
+    let mut left = edited.len() + kept.len();
+    if left == 0 || !checking() {
+        return Ok((Vec::new(), 0, None));
     }
 
-    for file in kept {
+    let mut afc = match files_of(udid).await {
+        Ok(afc) => afc,
+        Err(Need::Unlock) => return Err(Need::Unlock),
+        Err(reason) => return Ok((Vec::new(), left, Some(reason.to_string()))),
+    };
+    let mut found = Vec::new();
+    let mut skipped = 0;
+
+    for original in edited {
         if !wanted() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0, None));
         }
-        let Some(info) = if_there("cannot read an original", afc.get_file_info(&file.path)).await?
+        match edits(&mut afc, original).await {
+            Ok(edits) => found.extend(edits),
+            Err(Fault::Refused(_)) => skipped += 1,
+            // Every later question would wait as long.
+            Err(Fault::Silent(reason)) => return Ok((found, skipped + left, Some(reason))),
+        }
+        left -= 1;
+    }
+
+    for (path, known) in kept {
+        if !wanted() {
+            return Ok((Vec::new(), 0, None));
+        }
+        let Known::Kept {
+            taken,
+            kind,
+            name,
+            hidden,
+            favorite,
+        } = known
         else {
             continue;
         };
-        // Its path, size and mtime are what the folder knows it by.
-        found.push(Media {
-            size: info.size as u64,
-            mtime: info.modified,
-            ..file
-        });
+        match if_there("cannot read an original", afc.get_file_info(path)).await {
+            // Its path, size and mtime are what the folder knows it by.
+            Ok(Some(info)) => found.push(Media {
+                path: path.clone(),
+                name: name.clone(),
+                size: info.size as u64,
+                mtime: info.modified,
+                taken: taken.unwrap_or_else(|| here(info.modified)),
+                kind: kind.unwrap_or(Kind::of(name)),
+                hidden: *hidden,
+                favorite: *favorite,
+            }),
+            Ok(None) => {}
+            Err(Fault::Refused(_)) => skipped += 1,
+            Err(Fault::Silent(reason)) => return Ok((found, skipped + left, Some(reason))),
+        }
+        left -= 1;
     }
 
-    Ok(found)
+    Ok((found, skipped, None))
 }
 
 /// Photos' render of one edited file: FullSizeRender.jpg, .heic or .mov,
 /// beside the recipe of the edit. It is dated and sorted with its original;
 /// the clip of an edited Live Photo is that Live Photo's clip.
-async fn edits(afc: &mut AfcClient, original: &Media) -> Result<Vec<Media>, String> {
+async fn edits(afc: &mut AfcClient, original: &Media) -> Result<Vec<Media>, Fault> {
     let Some((folder, name)) = original.path.rsplit_once('/') else {
         return Ok(Vec::new());
     };
@@ -284,27 +407,80 @@ async fn edits(afc: &mut AfcClient, original: &Media) -> Result<Vec<Media>, Stri
             kind,
             // An edit is where its photo is.
             hidden: original.hidden,
+            favorite: original.favorite,
         });
     }
 
     Ok(found)
 }
 
-async fn walk_dcim(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media>, String> {
+/// How many connections ask the phone about its files at once while the
+/// camera roll is read. Photos.sqlite comes in alongside, and two are enough
+/// for the walk to end before it does; more only open connections.
+const READERS: usize = 2;
+
+/// The camera roll's files and folders, as `walk_dcim` shares them out: each
+/// reader takes the next file not yet asked about.
+struct Reading {
+    paths: Vec<String>,
+    cursor: AtomicUsize,
+    /// Files asked about so far, by all readers: what the window counts.
+    found: AtomicUsize,
+    stop: AtomicBool,
+}
+
+/// Every photo and video in /DCIM, in the order the folders list them. The
+/// names come from one connection; asking for each file's size and date is
+/// a round trip per file, shared out over `READERS` connections.
+async fn walk_dcim(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media>, Need> {
     let mut afc = files_of(udid).await?;
+    let reading = Arc::new(Reading {
+        paths: list_dcim(&mut afc).await?,
+        cursor: AtomicUsize::new(0),
+        found: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    });
 
-    let mut pending = vec!["/DCIM".to_string()];
+    let mut pool = JoinSet::new();
+    let mut first = Some(afc);
+    for _ in 0..READERS {
+        let afc = first.take();
+        let (reading, app, udid) = (reading.clone(), app.clone(), udid.to_string());
+        pool.spawn(async move { read_files(afc, &reading, &app, &udid, ticket).await });
+    }
+
     let mut media = Vec::new();
+    let mut failed = None;
+    while let Some(done) = pool.join_next().await {
+        let read = done.unwrap_or_else(|panic| {
+            Err(format!("a reader of the camera roll stopped unexpectedly: {panic}").into())
+        });
+        match read {
+            Ok(found) => media.extend(found),
+            Err(reason) => {
+                // One file unread is a camera roll that cannot be trusted.
+                reading.stop.store(true, Ordering::Relaxed);
+                failed.get_or_insert(reason);
+            }
+        }
+    }
+    if let Some(reason) = failed {
+        return Err(reason);
+    }
 
-    // A still, never a video: which .MOV is a Live Photo's clip, with no
-    // thumbnail of its own, is only known once the walk ends.
-    let mut latest = None;
+    media.sort_by_key(|(index, _)| *index);
+    Ok(media.into_iter().map(|(_, file)| file).collect())
+}
+
+/// The path of every photo and video under /DCIM, as its folders list them.
+async fn list_dcim(afc: &mut AfcClient) -> Result<Vec<String>, String> {
+    let mut pending = vec!["/DCIM".to_string()];
+    let mut paths = Vec::new();
 
     while let Some(directory) = pending.pop() {
-        // Every folder under /DCIM has to be readable. A phone that locks
-        // mid-walk fails the listing of whichever folder is next, and calling
-        // that "an entry that turned out to be a file" hands back a camera roll
-        // with a whole 10xAPPLE missing and nothing said about it.
+        // Every folder under /DCIM has to be readable. Calling a listing
+        // that failed "an entry that turned out to be a file" would hand back
+        // a camera roll with a whole 10xAPPLE missing and nothing said.
         let names = within("cannot read the camera roll", afc.list_dir(&directory)).await?;
 
         for name in names {
@@ -328,82 +504,136 @@ async fn walk_dcim(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media
                 continue;
             };
 
-            if !MEDIA.contains(&extension.to_lowercase().as_str()) {
-                continue;
-            }
-
-            let info = within("cannot read the camera roll", afc.get_file_info(&path)).await?;
-
-            let file = Media {
-                kind: Kind::of(&path),
-                name: name.clone(),
-                path,
-                size: info.size as u64,
-                mtime: info.modified,
-                taken: here(info.modified),
-                // Only Photos' record says; `settle` reads it.
-                hidden: false,
-            };
-
-            if file.kind != Kind::Video {
-                latest = Some(file.path.clone());
-            }
-
-            media.push(file);
-
-            // Nobody waits for this walk any more: another phone was chosen,
-            // or somebody looked again. Every question it asks slows the walk
-            // that replaced it.
-            if media.len() % 100 == 0
-                && !with(app, |state| {
-                    state.roll_seen(ticket, media.len(), latest.clone())
-                })
-            {
-                return Err("nobody is waiting for this walk".into());
+            if MEDIA.contains(&extension.to_lowercase().as_str()) {
+                paths.push(path);
             }
         }
     }
 
-    Ok(media)
+    Ok(paths)
+}
+
+/// One reader's share of the camera roll: each file it took, with where it
+/// is in the list. A reader that cannot open a connection of its own leaves
+/// its share to the others; the first is handed the one that listed.
+async fn read_files(
+    afc: Option<AfcClient>,
+    reading: &Reading,
+    app: &AppHandle,
+    udid: &str,
+    ticket: u64,
+) -> Result<Vec<(usize, Media)>, Need> {
+    let mut afc = match afc {
+        Some(afc) => afc,
+        None => match files_of(udid).await {
+            Ok(afc) => afc,
+            Err(_) => return Ok(Vec::new()),
+        },
+    };
+
+    let mut found = Vec::new();
+    // A still, never a video: which .MOV is a Live Photo's clip, with no
+    // thumbnail of its own, is only known once the walk ends.
+    let mut latest = None;
+
+    while !reading.stop.load(Ordering::Relaxed) {
+        let index = reading.cursor.fetch_add(1, Ordering::Relaxed);
+        let Some(path) = reading.paths.get(index) else {
+            break;
+        };
+
+        let info = within("cannot read the camera roll", afc.get_file_info(path)).await?;
+        let name = path
+            .rsplit_once('/')
+            .map_or(path.as_str(), |(_, name)| name);
+
+        let file = Media {
+            kind: Kind::of(path),
+            name: name.to_string(),
+            path: path.clone(),
+            size: info.size as u64,
+            mtime: info.modified,
+            taken: here(info.modified),
+            // Only Photos' record says; `settle` reads it.
+            hidden: false,
+            favorite: false,
+        };
+
+        if file.kind != Kind::Video {
+            latest = Some(file.path.clone());
+        }
+
+        found.push((index, file));
+
+        // Nobody waits for this walk any more: another phone was chosen,
+        // or somebody looked again. Every question it asks slows the walk
+        // that replaced it.
+        let seen = reading.found.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen.is_multiple_of(100)
+            && !with(app, |state| {
+                state.roll_seen(ticket, seen, latest.clone(), Phase::Counting)
+            })
+        {
+            return Err("nobody is waiting for this walk".to_string().into());
+        }
+    }
+
+    Ok(found)
 }
 
 /// What the Photos app knows about one file in /DCIM.
 #[derive(Debug, PartialEq)]
 pub enum Known {
     Taken {
-        taken: chrono::DateTime<chrono::FixedOffset>,
+        taken: Option<chrono::DateTime<chrono::FixedOffset>>,
         /// What it is, when Photos says more than the file's name does.
         kind: Option<Kind>,
         /// Edited in Photos: its render sits under /PhotoData/Mutations.
         edited: bool,
         /// In the Hidden album: shown there, and nowhere else in Photos.
         hidden: bool,
+        favorite: bool,
     },
     /// An original iCloud Photos keeps on the phone outside /DCIM: taken on
     /// another device, or shared to this one. Photos names its file by an
     /// id, so it carries the name it had where it was taken.
     Kept {
-        taken: chrono::DateTime<chrono::FixedOffset>,
+        taken: Option<chrono::DateTime<chrono::FixedOffset>>,
         kind: Option<Kind>,
         name: String,
         /// In the Hidden album.
         hidden: bool,
+        favorite: bool,
     },
     /// Photos does not show it: it is in Recently Deleted, where it stays in
     /// /DCIM for 30 days, or it is a frame of a burst that was not picked.
-    /// Not the Hidden album: a photo there is kept, and `hidden` above.
-    Hidden,
+    /// Not the Hidden album: a photo there is kept, and says so above.
+    Unshown,
 }
 
 /// Core Data counts seconds from 2001-01-01 UTC.
 const APPLE_EPOCH: i64 = 978_307_200;
 
-/// What Photos knows about each file in /DCIM, by its path on the phone.
+/// How the copy of Photos' record went, for the log: its size, and how many
+/// tries it took.
+#[derive(Default)]
+struct Pulled {
+    bytes: u64,
+    tries: u32,
+}
+
+/// How long Photos may keep changing before its record is read without:
+/// the files are then dated by when they were written.
+const BUSY: Duration = Duration::from_secs(60);
+
+/// What Photos knows about each file by its path on the phone, and whether
+/// it identified favorites.
 async fn photos(
     udid: &str,
     ticket: u64,
     wanted: &(dyn Fn() -> bool + Sync),
-) -> Result<HashMap<String, Known>, String> {
+    copied: &mut Pulled,
+) -> Result<(HashMap<String, Known>, bool), Need> {
     let scratch =
         std::env::temp_dir().join(format!("rollport-photos-{}-{ticket}", std::process::id()));
 
@@ -421,26 +651,62 @@ async fn photos(
         // Photos writes while we copy: a database and -wal from two moments
         // read as damaged, or worse, as rows that never stood together. So the
         // copy counts only when neither file changed on the phone meanwhile.
-        for _ in 0..3 {
+        // Photos writes the -wal often and the database only when it folds
+        // the -wal in, so a database that did not change is kept, and only
+        // its -wal is fetched again.
+        //
+        // Photos can write for a while, such as while iCloud brings photos
+        // down after an unlock. It is busy, not broken, so it is asked again
+        // after a pause for as long as BUSY allows.
+        let mut kept = None;
+        let mut why = "Photos kept changing while it was copied".to_string();
+        let started = Instant::now();
+        loop {
+            if copied.tries > 0 {
+                if started.elapsed() > BUSY || !wanted() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            copied.tries += 1;
             let before = moments(&mut afc).await;
+
+            if kept != Some(before[0]) {
+                pull(&mut afc, PHOTOS_DB, &db, wanted)
+                    .await
+                    .doing("Photos.sqlite")?;
+                copied.bytes = before[0].map_or(0, |(size, _)| size as u64);
+            }
 
             // Recent changes sit in the -wal file until Photos folds them in,
             // and SQLite replays it on open. Not the -shm: it is an index of
             // the -wal in shared memory, and SQLite rebuilds it.
-            pull(&mut afc, PHOTOS_DB, &db, wanted)
-                .await
-                .doing("Photos.sqlite")?;
             let _ = fs::remove_file(&wal);
-            if pull(&mut afc, PHOTOS_WAL, &wal, wanted).await.is_err() {
+            if let Err(reason) = pull(&mut afc, PHOTOS_WAL, &wal, wanted).await {
                 let _ = fs::remove_file(&wal);
+                // Only a -wal that is not there is no -wal. One that broke
+                // off holds what the database alone does not, such as a
+                // photo hidden a minute ago.
+                // It may have broken off because Photos folded it in: the
+                // next try asks again.
+                if if_there("Photos.sqlite-wal", afc.get_file_info(PHOTOS_WAL))
+                    .await?
+                    .is_some()
+                {
+                    why = format!("Photos.sqlite-wal: {reason}");
+                    kept = Some(before[0]);
+                    continue;
+                }
             }
 
-            if moments(&mut afc).await == before {
-                return read_photos(&db).doing("cannot read Photos.sqlite");
+            let after = moments(&mut afc).await;
+            if after == before {
+                return Ok(read_photos(&db).doing("cannot read Photos.sqlite")?);
             }
+            kept = (after[0] == before[0]).then_some(before[0]);
         }
 
-        Err("Photos kept changing while it was copied".to_string())
+        Err(why.into())
     }
     .await;
 
@@ -489,9 +755,10 @@ const PHOTOS_WAL: &str = "/PhotoData/Photos.sqlite-wal";
 async fn moments(afc: &mut AfcClient) -> [Option<(usize, chrono::NaiveDateTime)>; 2] {
     let mut seen = [None, None];
     for (slot, path) in seen.iter_mut().zip([PHOTOS_DB, PHOTOS_WAL]) {
-        *slot = within("", afc.get_file_info(path))
+        *slot = tokio::time::timeout(PATIENCE, afc.get_file_info(path))
             .await
             .ok()
+            .and_then(Result::ok)
             .map(|info| (info.size, info.modified));
     }
     seen
@@ -533,9 +800,12 @@ async fn pull(
 /// has in /DCIM; a Live Photo's clip has none of its own. ZDATECREATED is
 /// the time Photos shows, and moves when somebody adjusts it there. Each file
 /// matches one row by this path; a .MOV with no row is the clip beside its
-/// Live Photo's still.
-pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
-    let db = rusqlite::Connection::open(path)?;
+/// Live Photo's still. Also whether Photos can tell us which are favorites.
+pub fn read_photos(path: &Path) -> rusqlite::Result<(HashMap<String, Known>, bool)> {
+    // Read-only: the copy is thrown away, and SQLite would otherwise fold the
+    // -wal into it as it closes.
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     // Columns come and go between versions of iOS, and the asset table was
     // ZGENERICASSET before iOS 14. A column this iOS lacks reads as empty, so
@@ -550,6 +820,14 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
     if asset.is_empty() {
         table = "ZGENERICASSET";
         asset = columns(table)?;
+    }
+    // Except which photos are hidden: read as empty, every hidden photo would
+    // be imported into a folder that leaves the Hidden album on the iPhone.
+    // Unread, Photos says nothing, and the window asks before importing.
+    if !asset.contains("ZHIDDEN") {
+        return Err(rusqlite::Error::InvalidColumnName(format!(
+            "{table}.ZHIDDEN"
+        )));
     }
     let extra = columns("ZADDITIONALASSETATTRIBUTES")?;
     let joined = extra.contains("ZASSET");
@@ -582,15 +860,15 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
     );
     let (adjusted, has_adjustments) = (a("ZADJUSTMENTSSTATE"), a("ZHASADJUSTMENTS"));
     let (original, cloud) = (x("ZORIGINALFILENAME"), a("ZCLOUDLOCALSTATE"));
-    // The Hidden album. Its own column: a hidden photo is neither trashed
-    // nor a burst frame nobody picked.
     let in_hidden = a("ZHIDDEN");
+    let favorite = a("ZFAVORITE");
+    let mut favorites_available = asset.contains("ZFAVORITE");
 
     let mut rows = db.prepare(&format!(
         "SELECT a.ZDIRECTORY, a.ZFILENAME, {created}, {trashed}, {zone},
                 {burst} IS NOT NULL AND {visibility} != 0, {kind},
                 COALESCE({adjusted}, 0) > 0 OR COALESCE({has_adjustments}, 0) = 1, {original},
-                COALESCE({in_hidden}, 0) != 0
+                COALESCE({in_hidden}, 0) != 0, {favorite}
          FROM {table} a {join}
          WHERE (a.ZDIRECTORY LIKE 'DCIM/%'
                 OR ({cloud} = 1 AND (a.ZDIRECTORY LIKE 'PhotoData/CPLAssets%'
@@ -598,7 +876,7 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
            AND a.ZFILENAME IS NOT NULL"
     ))?;
 
-    rows.query_map([], |row| {
+    let files = rows.query_map([], |row| {
         let folder: String = row.get(0)?;
         let file: String = row.get(1)?;
         // iCloud's store sits under /PhotoData, which some versions leave out.
@@ -624,23 +902,36 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
         let hidden: bool = row.get(9)?;
 
         if trashed.unwrap_or(0) != 0 || unpicked.unwrap_or(false) {
-            return Ok(Some((path, Known::Hidden)));
+            return Ok((path, Known::Unshown));
         }
 
-        let utc = created
-            .and_then(|seconds| {
-                chrono::DateTime::from_timestamp(seconds.floor() as i64 + APPLE_EPOCH, 0)
-            })
-            .map(|utc| utc.naive_utc());
-
-        let Some(utc) = utc else {
-            return Ok(None);
+        // An unfamiliar value makes the filter unreliable. The other
+        // columns still tell us which files are hidden and when to date them.
+        let favorite = match row.get::<_, Option<i64>>(10) {
+            Ok(Some(1)) => true,
+            Ok(Some(0) | None) => false,
+            _ => {
+                favorites_available = false;
+                false
+            }
         };
 
-        let taken = offset
-            .and_then(|seconds| i32::try_from(seconds).ok())
-            .and_then(chrono::FixedOffset::east_opt)
-            .map_or_else(|| here(utc), |zone| utc.and_utc().with_timezone(&zone));
+        let taken = created
+            .filter(|seconds| seconds.is_finite())
+            .and_then(|seconds| (seconds.floor() as i64).checked_add(APPLE_EPOCH))
+            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            .and_then(|seconds| {
+                let zone = offset
+                    .and_then(|offset| i32::try_from(offset).ok())
+                    .and_then(chrono::FixedOffset::east_opt);
+                match zone {
+                    Some(zone) => seconds
+                        .naive_utc()
+                        .checked_add_offset(zone)
+                        .map(|_| seconds.with_timezone(&zone)),
+                    None => Some(here(seconds.naive_utc())),
+                }
+            });
 
         if !path.starts_with("/DCIM/") {
             // The name it had where it came from, as far as a folder can
@@ -649,30 +940,32 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
                 .map(|name| portable(&name))
                 .filter(|name| !name.is_empty())
                 .unwrap_or(file);
-            return Ok(Some((
+            return Ok((
                 path,
                 Known::Kept {
                     taken,
                     kind,
                     name,
                     hidden,
+                    favorite,
                 },
-            )));
+            ));
         }
 
         let edited = edited.unwrap_or(false);
-        Ok(Some((
+        Ok((
             path,
             Known::Taken {
                 taken,
                 kind,
                 edited,
                 hidden,
+                favorite,
             },
-        )))
-    })?
-    .filter_map(Result::transpose)
-    .collect()
+        ))
+    })?;
+    let files = files.collect::<rusqlite::Result<_>>()?;
+    Ok((files, favorites_available))
 }
 
 /// Each file gets the time Photos shows for it, and what is in Recently
@@ -686,7 +979,7 @@ pub fn read_photos(path: &Path) -> rusqlite::Result<HashMap<String, Known>> {
 pub fn settle(media: &mut Vec<Media>, known: &HashMap<String, Known>) {
     let mut held: HashSet<String> = known
         .iter()
-        .filter(|(_, known)| **known == Known::Hidden)
+        .filter(|(_, known)| **known == Known::Unshown)
         .map(|(path, _)| stem(path))
         .collect();
 
@@ -716,11 +1009,13 @@ pub fn settle(media: &mut Vec<Media>, known: &HashMap<String, Known>) {
                 taken,
                 kind,
                 hidden,
+                favorite,
                 ..
             }) => {
-                file.taken = *taken;
+                file.taken = taken.unwrap_or(file.taken);
                 file.kind = kind.unwrap_or(file.kind);
                 file.hidden = *hidden;
+                file.favorite = *favorite;
             }
             _ => file.hidden = hidden.contains(&stem(&file.path)),
         }
@@ -728,9 +1023,9 @@ pub fn settle(media: &mut Vec<Media>, known: &HashMap<String, Known>) {
 }
 
 /// A .mov beside an image of the same name is the video half of a Live Photo,
-/// and carries the image's time. The image is a Live Photo, also where Photos
-/// does not say so, as on older iOS.
-pub fn mark_live_videos(media: &mut [Media]) {
+/// and carries the image's time and favorite flag. The image is a Live Photo,
+/// also where Photos does not say so, as on older iOS.
+pub fn mark_live_videos(media: &mut [Media], known: Option<&HashMap<String, Known>>) {
     let still = |file: &Media| {
         matches!(
             extension(&file.path).as_deref(),
@@ -739,10 +1034,10 @@ pub fn mark_live_videos(media: &mut [Media]) {
     };
     let movie = |file: &Media| extension(&file.path).as_deref() == Some("mov");
 
-    let images: HashMap<String, chrono::DateTime<chrono::FixedOffset>> = media
+    let images: HashMap<_, _> = media
         .iter()
         .filter(|file| still(file))
-        .map(|file| (stem(&file.path), file.taken))
+        .map(|file| (stem(&file.path), (file.taken, file.favorite)))
         .collect();
     let clips: HashSet<String> = media
         .iter()
@@ -756,23 +1051,16 @@ pub fn mark_live_videos(media: &mut [Media]) {
         }
         if movie(file) {
             file.kind = Kind::LiveVideo;
-            file.taken = images[&stem(&file.path)];
+            let (taken, favorite) = images[&stem(&file.path)];
+            file.taken = taken;
+            // A movie with its own Photos row has its own favorite flag.
+            if known.is_some_and(|files| !files.contains_key(&file.path)) {
+                file.favorite = favorite;
+            }
         } else if still(file) && file.kind == Kind::Photo {
             file.kind = Kind::LivePhoto;
         }
     }
-}
-
-pub fn extension(path: &str) -> Option<String> {
-    path.rsplit_once('.')
-        .map(|(_, extension)| extension.to_lowercase())
-}
-
-/// The whole path without its extension, so pairing is per folder.
-pub fn stem(path: &str) -> String {
-    path.rsplit_once('.')
-        .map(|(stem, _)| stem.to_lowercase())
-        .unwrap_or_else(|| path.to_lowercase())
 }
 
 pub const CHUNK: usize = 1 << 20;
@@ -849,7 +1137,7 @@ impl TimeLeft {
             self.sampled = (now, arrived);
         }
 
-        let fresh = (self.rate > 1.0).then(|| left as f64 / self.rate);
+        let fresh = (self.rate > 1.0).then_some(left as f64 / self.rate);
         self.quote = requote(self.quote, fresh, now);
         self.quote
             .map(|(left, at)| (left - (now - at)).max(0.0) as u64)
@@ -878,6 +1166,140 @@ const WORKERS: usize = 4;
 const ATTEMPTS: u32 = 3;
 const BACKOFF: Duration = Duration::from_millis(250);
 
+/// What every worker of one run shares.
+pub struct Job {
+    udid: String,
+    destination: PathBuf,
+    layout: String,
+    /// Where the folder puts hidden photos.
+    place: Place,
+    files: Vec<Media>,
+    /// The next file no worker has taken yet.
+    cursor: AtomicUsize,
+    cancel: Arc<AtomicBool>,
+    /// Bytes read from the phone so far, also of files that then failed.
+    streamed: AtomicU64,
+    /// What the files being copied right now have still to write: the disk
+    /// does not yet show it.
+    held: Mutex<u64>,
+    /// The disk refused a file for its size: FAT32 holds none over 4 GB, so
+    /// a later one that large stays on the phone without being fetched.
+    too_large: AtomicBool,
+    /// Each photo with more than one file, by `Media::owner`: a Live
+    /// Photo's still and clip, a photo and its edits. One lock for all of
+    /// them: two photos that want the same names would otherwise each take
+    /// half of them.
+    photos: Mutex<HashMap<String, Photo>>,
+}
+
+/// The files of one photo in a run, and the suffix they are named with once
+/// one of them has a name: other apps take a still and its clip for a pair
+/// only while their names match.
+struct Photo {
+    /// Where they are in `Job::files`.
+    files: Vec<usize>,
+    suffix: Option<usize>,
+}
+
+impl Job {
+    fn new(
+        udid: &str,
+        destination: &Path,
+        layout: &str,
+        place: Place,
+        files: Vec<Media>,
+        cancel: Arc<AtomicBool>,
+    ) -> Job {
+        let mut photos: HashMap<String, Photo> = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            photos
+                .entry(file.owner())
+                .or_insert(Photo {
+                    files: Vec::new(),
+                    suffix: None,
+                })
+                .files
+                .push(index);
+        }
+        photos.retain(|_, photo| photo.files.len() > 1);
+
+        Job {
+            udid: udid.to_string(),
+            destination: destination.to_path_buf(),
+            layout: layout.to_string(),
+            place,
+            files,
+            cursor: AtomicUsize::new(0),
+            cancel,
+            streamed: AtomicU64::new(0),
+            held: Mutex::new(0),
+            too_large: AtomicBool::new(false),
+            photos: Mutex::new(photos),
+        }
+    }
+
+    /// Where this file goes in the folder, by the name the layout gives it:
+    /// only a hidden one is moved by the folder's place for those.
+    fn placed(&self, file: &Media, rendered: &str) -> PathBuf {
+        self.destination.join(if file.hidden {
+            self.place.of(rendered)
+        } else {
+            rendered.to_string()
+        })
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// A name for this file that nothing else has taken, as `claim` finds
+    /// one, with the suffix of the other files of its photo. The first of
+    /// them to get a name takes the first suffix free for them all.
+    fn claim(&self, file: &Media, target: PathBuf) -> Result<PathBuf, Failed> {
+        let mut photos = self.photos.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(photo) = photos.get_mut(&file.owner()) else {
+            drop(photos);
+            return claim(target);
+        };
+
+        if let Some(n) = photo.suffix {
+            // Something outside this run took it since: the file lands apart
+            // from its pair rather than not at all.
+            return match take(suffixed(&target, n))? {
+                Some(name) => Ok(name),
+                None => claim(target),
+            };
+        }
+
+        let others: Vec<(PathBuf, &Media)> = photo
+            .files
+            .iter()
+            .map(|&index| &self.files[index])
+            .filter(|other| other.path != file.path)
+            .map(|other| {
+                let rendered = render(&self.layout, &other.name, other.taken.naive_local());
+                (self.placed(other, &rendered), other)
+            })
+            .collect();
+
+        for n in 0.. {
+            // A partner from an earlier run, already on disk, is no obstacle.
+            let free = others.iter().all(|(name, other)| {
+                let name = suffixed(name, n);
+                !name.exists() || may_hold(&name, other)
+            });
+            if free && let Some(name) = take(suffixed(&target, n))? {
+                photo.suffix = Some(n);
+                return Ok(name);
+            }
+        }
+
+        unreachable!()
+    }
+}
+
+/// Copy these files into the folder. An Err is a run that never began: the
+/// phone would not open its files, or the folder would not open.
 pub async fn copy_all(
     app: &AppHandle,
     udid: &str,
@@ -885,7 +1307,7 @@ pub async fn copy_all(
     media: Vec<Media>,
     settings: Settings,
     cancel: &Arc<AtomicBool>,
-) -> Result<Report, String> {
+) -> Result<Report, Need> {
     // That the phone will talk to us at all, established once, before the
     // workers each decide it for themselves, and before rollport-library.db is made: a
     // first run that cannot reach the phone writes nothing into the folder.
@@ -894,72 +1316,53 @@ pub async fn copy_all(
     // Opening rollport-library.db is blocking work, kept off the async workers.
     let opened = tokio::task::spawn_blocking({
         let destination = destination.to_path_buf();
-        let written = settings.clone();
 
         move || {
             // Before anything is written: another import into this folder, from
             // another window, user or computer, would fetch the same photos.
-            let lock = lock_folder(&destination)?;
+            let Some(lock) = lock_folder(&destination)? else {
+                return Ok(None);
+            };
 
             // The one moment a rollport-library.db is brought into being, if it is not
             // there yet. Until now the folder was somewhere you had chosen,
-            // not something we had written to. Files are named with the layout
-            // it then holds: one that has imported keeps its own.
+            // not something we had written to. Files are named and taken as
+            // it then says: one that has imported keeps its own, and another
+            // window may have changed what it takes since this one read it.
             let library = Library::create(&destination)?;
-            library.write_settings(&written)?;
-
-            let layout = library
-                .setting("layout")?
-                .unwrap_or_else(crate::state::default_layout);
+            library.seed_settings(&settings)?;
 
             sweep(&destination);
 
-            Ok::<_, String>((library, layout, lock))
+            let saved = library.settings()?;
+
+            Ok::<_, String>(Some((library, saved, lock)))
         }
     })
     .await
     .doing("cannot read rollport-library.db")?;
 
-    // Held until the copy returns, and let go by the system if the app dies.
-    let (library, layout, _lock) = opened?;
-    // What becomes of hidden photos: the answer the run was started with,
-    // which is the one just written into the folder.
-    let hidden = settings.hidden.unwrap_or_default();
-    let fetch = Arc::new(media);
-
-    let files = fetch.len();
-    // What the window counts: items as Batch counts them, each done once
-    // its last file is.
-    let items = Batch::of(fetch.iter()).items;
-    let mut files_left: HashMap<String, usize> = HashMap::new();
-    for file in fetch.iter() {
-        *files_left.entry(file.owner()).or_default() += 1;
-    }
-    let mut items_done = 0;
-    let total_bytes = fetch.iter().map(|file| file.size).sum::<u64>();
+    // Claim until the copy returns, and let go by the system if the app dies.
+    // None: another import holds the folder, and this one waits for it.
+    let Some((library, saved, _lock)) = opened? else {
+        return Ok(Report::ended(udid, End::Busy));
+    };
+    let media = media
+        .into_iter()
+        .filter(|file| saved.takes.takes(file))
+        .collect();
+    let job = Arc::new(Job::new(
+        udid,
+        destination,
+        &saved.layout,
+        saved.hidden_place,
+        media,
+        cancel.clone(),
+    ));
+    let mut tally = Tally::new(&job.files, saved.hidden_place.apart());
     let started = Instant::now();
-
-    let streamed = Arc::new(AtomicU64::new(0));
-    // What the files being copied right now have still to write: the disk
-    // does not yet show it.
-    let held = Arc::new(Mutex::new(0u64));
     let mut time_left = TimeLeft::default();
 
-    let mut files_done = 0;
-    let mut lost = Lost::default();
-    let mut bytes = 0;
-    // What was on disk already, and so never streams.
-    let mut skipped = 0;
-    let mut latest = None;
-    let mut landed = Vec::new();
-
-    // Why the run is over before its end, once the folder has said. The
-    // workers are stopped by the flag, between chunks, and drained: aborting
-    // one mid-read drops an AFC file unclosed, which idevice asserts against.
-    let mut fatal = None;
-    let mut full = false;
-
-    let cursor = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut pool = tokio::task::JoinSet::new();
 
@@ -968,75 +1371,15 @@ pub async fn copy_all(
         // itself. The rest open their own, and one that cannot open one leaves
         // its share of the queue to the others.
         let mut afc = first.take();
-
-        let (fetch, cursor, tx, cancel, streamed, held) = (
-            fetch.clone(),
-            cursor.clone(),
-            tx.clone(),
-            cancel.clone(),
-            streamed.clone(),
-            held.clone(),
-        );
-        let (udid, destination, layout) =
-            (udid.to_string(), destination.to_path_buf(), layout.clone());
+        let (job, tx) = (job.clone(), tx.clone());
 
         pool.spawn(async move {
-            while !cancel.load(Ordering::Relaxed) {
-                let index = cursor.fetch_add(1, Ordering::Relaxed);
-
-                let Some(file) = fetch.get(index) else { break };
-
-                // Only ever sent when the loop below breaks before its first
-                // attempt, which is the one case: somebody pressed Stop.
-                let mut outcome = Err(Failed::File("stopped".to_string()));
-
-                for attempt in 0..ATTEMPTS {
-                    // Stop is not a failure to retry. Without this the worker
-                    // spends two more AFC handshakes and a second of backoff
-                    // rediscovering that it was told to stop.
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let client = match &mut afc {
-                        Some(client) => client,
-                        None => match files_of(&udid).await {
-                            Ok(open) => afc.insert(open),
-                            Err(reason) => {
-                                outcome = Err(Failed::File(reason));
-                                if attempt + 1 < ATTEMPTS {
-                                    tokio::time::sleep(BACKOFF).await;
-                                }
-                                continue;
-                            }
-                        },
-                    };
-
-                    outcome = copy(
-                        client,
-                        file,
-                        &destination,
-                        &layout,
-                        hidden,
-                        &cancel,
-                        &streamed,
-                        &held,
-                    )
-                    .await;
-
-                    if !worth_again(&outcome) {
-                        break;
-                    }
-
-                    // It may have been the connection rather than the file, and
-                    // a dead one would fail the next two attempts just as fast.
-                    afc = None;
-
-                    if attempt + 1 < ATTEMPTS {
-                        tokio::time::sleep(BACKOFF).await;
-                    }
-                }
-
+            while !job.stopped() {
+                let index = job.cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(file) = job.files.get(index) else {
+                    break;
+                };
+                let outcome = fetch(&mut afc, file, &job).await;
                 if tx.send((index, outcome)).is_err() {
                     break;
                 }
@@ -1062,159 +1405,263 @@ pub async fn copy_all(
         };
 
         if let Some((index, outcome)) = finished {
-            let file = &fetch[index];
+            let file = &job.files[index];
 
-            files_done += 1;
-            if let Some(left) = files_left.get_mut(&file.owner()) {
-                *left -= 1;
-                items_done += usize::from(*left == 0);
+            if let Ok(Copied::Undated(reason)) = &outcome {
+                crate::note(app, &format!("cannot date {}: {reason}", file.name));
             }
-            bytes += file.size;
 
-            let recorded = match outcome {
-                Ok(Copied::Fetched) => {
-                    landed.push(file);
-
-                    // A Live Photo's clip has no thumbnail; its still stands for it.
-                    // A hidden photo kept from the rest is not shown either.
-                    if !file.is_live_video() && !file.is_edit() && !(file.hidden && hidden.veils())
-                    {
-                        latest = Some(file.path.clone());
-                    }
-
-                    library.record(file)
-                }
-                // It was already on disk but the folder had never been told.
-                // Recording it is what stops it being offered as new for ever.
-                Ok(Copied::Already) => {
-                    skipped += file.size;
-                    library.record(file)
-                }
-                // A folder that cannot be written to is the end of the run: every
-                // file left would fail the same way, every attempt, with a
-                // timeout between.
-                Err(Failed::Folder(reason)) => Err(reason),
-                // What fits is copied; the rest waits for space. Not a failure, and
-                // not the end: the files in flight finish, and a smaller one later
-                // in the list may still fit. Said once, at the end.
-                Err(Failed::Full) => {
-                    full = true;
-                    Ok(())
-                }
-                // A file we cannot read is one file, not the end of the run. The
-                // rest of the camera roll is still worth copying, and the folder
-                // will offer this one again next time.
-                Err(Failed::File(reason)) => {
-                    lost.add(&file.name, reason, cancel.load(Ordering::Relaxed));
-                    Ok(())
-                }
-                Err(Failed::TooLarge) => {
-                    let reason = "too large for this drive: FAT32 drives hold files up to 4 GB";
-                    lost.add(&file.name, reason.into(), cancel.load(Ordering::Relaxed));
-                    Ok(())
-                }
-                // One file the folder has no name for, as one too large is
-                // one it has no room for: the rest still arrive.
-                Err(Failed::Name) => {
-                    let reason = "its name cannot be used for a file in this folder";
-                    lost.add(&file.name, reason.into(), cancel.load(Ordering::Relaxed));
-                    Ok(())
-                }
-            };
-
-            if let Err(reason) = recorded {
-                cancel.store(true, Ordering::Relaxed);
-                fatal.get_or_insert(reason);
+            if tally.land(file, outcome, job.stopped(), |file| library.record(file)) {
+                job.cancel.store(true, Ordering::Relaxed);
             }
 
             // The last announcement waits for no clock.
-            if files_done < files {
+            if !tally.files_left.is_empty() {
                 continue;
             }
         }
 
-        let arrived = streamed.load(Ordering::Relaxed);
-        let gone = arrived + skipped;
+        let arrived = job.streamed.load(Ordering::Relaxed);
         let eta = time_left.at(
             started.elapsed().as_secs_f64(),
             arrived,
-            total_bytes.saturating_sub(gone),
+            tally.left(arrived),
         );
-
-        with(app, |state| {
-            state.progress(Progress {
-                done: items_done,
-                total: items,
-                // A retried file streams twice; a failed one may never stream.
-                bytes: bytes.max(gone).min(total_bytes),
-                total_bytes,
-                eta,
-                latest: latest.clone(),
-            })
-        });
+        crate::progressed(app, tally.progress(arrived, eta));
     }
 
     // A worker that panicked never reported its file. It is one that did not
     // arrive, not one that was never there.
     while let Some(joined) = pool.join_next().await {
         // After Stop, that is idevice's debug assert on a phone that went
-        // away mid-close (see `Lost::add`).
+        // away mid-close (see `Tally::lose`).
         if joined.is_err() {
-            lost.add(
-                "",
-                "the copy stopped unexpectedly".into(),
-                cancel.load(Ordering::Relaxed),
-            );
+            tally.crashed(job.stopped());
         }
     }
 
-    let end = ending(fatal, full, cancel.load(Ordering::Relaxed));
-    let landed = Batch::shown(landed, hidden.veils());
-
-    Ok(Report {
-        imported: landed.items,
-        bytes: landed.bytes,
-        seconds: started.elapsed().as_secs(),
-        end,
-        newest: landed.newest,
-        udid: udid.to_string(),
-        // One unreadable file is not a reason to abandon the other nine
-        // thousand, so what it was is reported at the end of the run.
-        trouble: lost.trouble(),
-        // Written by whoever started the run, who knows what it ran on.
-        details: String::new(),
-    })
+    Ok(tally.report(udid, started.elapsed().as_secs(), job.stopped()))
 }
 
-/// The files that did not arrive, by name, with what each said. Which file,
-/// and what it said, is the difference between one bad photo and a phone that
-/// locked halfway through.
-#[derive(Default)]
-struct Lost(Vec<(String, String)>);
+/// One file, with more goes when it failed by itself. After a failure the
+/// connection is dropped: it may have been the connection rather than the
+/// file, and a dead one would fail the next goes just as fast.
+async fn fetch(afc: &mut Option<AfcClient>, file: &Media, job: &Job) -> Result<Copied, Failed> {
+    let mut outcome = Err(Failed::Stopped);
 
-impl Lost {
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(BACKOFF).await;
+        }
+        if job.stopped() {
+            return Err(Failed::Stopped);
+        }
+
+        let client = match afc {
+            Some(client) => client,
+            None => match files_of(&job.udid).await {
+                Ok(open) => afc.insert(open),
+                Err(reason) => {
+                    outcome = Err(Failed::File(reason.to_string()));
+                    continue;
+                }
+            },
+        };
+
+        outcome = copy(client, file, job).await;
+
+        if matches!(outcome, Err(Failed::TooLarge)) {
+            job.too_large.store(true, Ordering::Relaxed);
+        }
+        if !worth_again(&outcome) {
+            return outcome;
+        }
+        *afc = None;
+    }
+
+    outcome
+}
+
+/// What a run has done, counted as each file's outcome lands.
+struct Tally<'a> {
+    /// The folder keeps hidden photos apart, so none is shown as a print.
+    veiled: bool,
+    /// Photos and videos as `Batch::items` counts them.
+    items: usize,
+    /// How many files of each of them have still to report, by
+    /// `Media::owner`. One is done once it is gone from here, and the run
+    /// once this is empty.
+    files_left: HashMap<String, usize>,
+    total_bytes: u64,
+    /// What the files done weigh, whatever became of them.
+    bytes: u64,
+    /// The newest photo that landed, for the window's prints.
+    latest: Option<Print>,
+    landed: Vec<&'a Media>,
+    /// The files that did not arrive, by name, with what each said. Which
+    /// file, and what it said, is the difference between one bad photo and a
+    /// phone that locked halfway through.
+    lost: Vec<(String, String)>,
+    full: bool,
+    /// Why the run is over before its end, once the folder has said. The
+    /// workers are stopped by the flag, between chunks, and drained: aborting
+    /// one mid-read drops an AFC file unclosed, which idevice asserts against.
+    fatal: Option<String>,
+}
+
+impl<'a> Tally<'a> {
+    fn new(files: &'a [Media], veiled: bool) -> Tally<'a> {
+        let mut files_left: HashMap<String, usize> = HashMap::new();
+        for file in files {
+            *files_left.entry(file.owner()).or_default() += 1;
+        }
+        Tally {
+            veiled,
+            items: files_left.len(),
+            files_left,
+            total_bytes: files.iter().map(|file| file.size).sum(),
+            bytes: 0,
+            latest: None,
+            landed: Vec::new(),
+            lost: Vec::new(),
+            full: false,
+            fatal: None,
+        }
+    }
+
+    /// One file's outcome, `stopped` when the run was told to stop. What
+    /// landed is recorded in the folder. Answers whether the run ends: a
+    /// folder that cannot be written to fails every file left the same way.
+    fn land(
+        &mut self,
+        file: &'a Media,
+        outcome: Result<Copied, Failed>,
+        stopped: bool,
+        record: impl FnOnce(&Media) -> Result<(), String>,
+    ) -> bool {
+        let ends = match self.counted(file, outcome, stopped) {
+            Ok(true) => record(file).err(),
+            Ok(false) => None,
+            Err(reason) => Some(reason),
+        };
+        let Some(reason) = ends else {
+            return false;
+        };
+        self.fatal.get_or_insert(reason);
+        true
+    }
+
+    /// A worker panicked before it said which file.
+    fn crashed(&mut self, stopped: bool) {
+        self.lose("", "the copy stopped unexpectedly".into(), stopped);
+    }
+
     /// One file that did not arrive. After Stop it is not lost: the stop
     /// broke it off, the phone still has all of it, and the folder takes it
     /// next time. Nor after a broken folder, which raises the stop flag too
     /// and is said once, as the run's end.
-    fn add(&mut self, name: &str, reason: String, stopped: bool) {
+    fn lose(&mut self, name: &str, reason: String, stopped: bool) {
         if !stopped {
-            self.0.push((name.to_string(), reason));
+            self.lost.push((name.to_string(), reason));
         }
     }
 
-    fn trouble(self) -> Option<Trouble> {
-        (!self.0.is_empty()).then_some(Trouble(self.0))
+    /// Counts one file's outcome. Answers whether to record the file, or
+    /// why the run ends.
+    fn counted(
+        &mut self,
+        file: &'a Media,
+        outcome: Result<Copied, Failed>,
+        stopped: bool,
+    ) -> Result<bool, String> {
+        let owner = file.owner();
+        if let Some(left) = self.files_left.get_mut(&owner) {
+            *left -= 1;
+            if *left == 0 {
+                self.files_left.remove(&owner);
+            }
+        }
+        self.bytes += file.size;
+
+        match outcome {
+            Ok(Copied::Fetched | Copied::Undated(_)) => {
+                self.landed.push(file);
+                // A Live Photo's clip and an edit have no thumbnail; the
+                // photo stands for them.
+                if !file.rides_along() && !(self.veiled && file.hidden) {
+                    self.latest = Some(file.print());
+                }
+                Ok(true)
+            }
+            // It was already on disk but the folder had never been told.
+            // Recording it is what stops it being offered as new for ever.
+            // Its bytes streamed when they were compared.
+            Ok(Copied::Already) => Ok(true),
+            Err(Failed::Folder(reason)) => Err(reason),
+            // What fits is copied; the rest waits for space. Not a failure,
+            // and not the end: the files in flight finish, and a smaller one
+            // later in the list may still fit. Said once, at the end.
+            Err(Failed::Full) => {
+                self.full = true;
+                Ok(false)
+            }
+            // Broken off by Stop: the phone still has all of it.
+            Err(Failed::Stopped) => Ok(false),
+            // One file, not the end of the run. The rest of the camera roll
+            // is still worth copying, and the folder offers this one again.
+            Err(failed) => {
+                self.lose(&file.name, failed.reason(), stopped);
+                Ok(false)
+            }
+        }
+    }
+
+    /// What is left to stream, after `arrived` bytes.
+    fn left(&self, arrived: u64) -> u64 {
+        self.total_bytes.saturating_sub(arrived)
+    }
+
+    fn progress(&self, arrived: u64, eta: Option<u64>) -> Progress {
+        Progress {
+            done: self.items - self.files_left.len(),
+            total: self.items,
+            // A retried file streams twice; a failed one may never stream.
+            bytes: self.bytes.max(arrived).min(self.total_bytes),
+            total_bytes: self.total_bytes,
+            eta,
+            latest: self.latest.clone(),
+        }
+    }
+
+    fn report(self, udid: &str, seconds: u64, stopped: bool) -> Report {
+        let end = ending(self.fatal, self.full, stopped);
+        let landed = Batch::shown(self.landed, self.veiled);
+
+        Report {
+            imported: landed.items,
+            bytes: landed.bytes,
+            seconds,
+            end,
+            newest: landed.newest,
+            udid: udid.to_string(),
+            // One unreadable file is not a reason to abandon the other nine
+            // thousand, so what it was is reported at the end of the run.
+            trouble: (!self.lost.is_empty()).then_some(Trouble(self.lost)),
+            // Written by whoever started the run, who knows what it ran on.
+            name: String::new(),
+            details: String::new(),
+        }
     }
 }
 
 /// The file whose lock says an import is writing into the folder.
 const FOLDER_LOCK: &str = ".rollport-lock";
 
-/// Take the folder for this import: Err while another import holds it. The
+/// Take the folder for this import: None while another import holds it. The
 /// lock is the system's, so it never outlives its holder. A folder that
-/// cannot be locked at all — some network shares — is imported into without.
-fn lock_folder(destination: &Path) -> Result<Option<fs::File>, String> {
+/// cannot be locked at all — some network shares — is imported into without
+/// a lock file held.
+pub(crate) fn lock_folder(destination: &Path) -> Result<Option<Option<fs::File>>, String> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1223,11 +1670,9 @@ fn lock_folder(destination: &Path) -> Result<Option<fs::File>, String> {
         .doing("cannot write into the folder")?;
 
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err("Another import is writing into this folder. Import again once it is done.".into())
-        }
-        Err(fs::TryLockError::Error(_)) => Ok(None),
+        Ok(()) => Ok(Some(Some(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(_)) => Ok(Some(None)),
     }
 }
 
@@ -1248,44 +1693,59 @@ fn worth_again(outcome: &Result<Copied, Failed>) -> bool {
     matches!(outcome, Err(Failed::File(_)))
 }
 
-/// The name a file is copied under until it is whole: where it lives on the
-/// phone, which no other file shares, and this process, because another copy
-/// of the app may be fetching the same photo into the same folder.
-fn scratch_name(path: &str) -> String {
-    format!(
-        ".{}.{}.tmp",
-        path.trim_start_matches('/').replace('/', "_"),
-        std::process::id()
-    )
-}
-
-/// How long a scratch file sits untouched before it belongs to nobody. A copy
-/// writes to its file every fraction of a second, and a read that stalls
-/// longer than PATIENCE fails and takes its file with it.
+/// How long a scratch file, or a copy of the Photos database, sits untouched
+/// before it belongs to nobody. A copy writes to its file every fraction of a
+/// second, and a read that stalls longer than PATIENCE fails and takes its
+/// file with it.
 const ABANDONED: Duration = Duration::from_secs(10 * 60);
 
-/// A run that was killed rather than stopped — the app quit, the machine went
-/// down — leaves its scratch files behind, and one of them can be four
-/// gigabytes. They are hidden, so nothing else will ever mention them. Only
-/// the abandoned ones go: another window may be importing into this folder,
-/// and a network drive may not honour a lock that would have kept it out.
+/// How a scratch file's name starts.
+const SCRATCH: &str = ".rollport-copy-";
+
+/// Whether a name is one `new_scratch` gives: the prefix, two numbers and
+/// .tmp. A layout may start a photo's name with the prefix too, and the sweep
+/// must never take a photo.
+fn is_scratch(name: &str) -> bool {
+    name.strip_prefix(SCRATCH)
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, count)| {
+            [pid, count]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// A file a copy is written to until it is whole: new, in the destination, so
+/// landing it is a rename on the same disk. Another worker may land a file
+/// on the same final name, and another window may copy into this folder, so
+/// the name holds this process and a count.
+fn new_scratch(destination: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{SCRATCH}{}-{next}.tmp", std::process::id());
+        let path = destination.join(name);
+        match fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// A run that was killed rather than stopped leaves its scratch files behind,
+/// and one of them can be four gigabytes. They are hidden, so nothing else
+/// will ever mention them. Only the abandoned ones go: another window may be
+/// importing into this folder, and a network drive may not honour the lock
+/// that would have kept it out.
 fn sweep(destination: &Path) {
     let Ok(entries) = fs::read_dir(destination) else {
         return;
     };
 
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-
-        // Ours, and not a download of somebody else's. Asked first: with a
-        // flat layout every photo in the library is in this listing. Edits
-        // and iCloud's originals come from /PhotoData; .part is from 0.1.0,
-        // which OneDrive uploaded, as it skips .tmp.
-        let ours = (name.starts_with(".DCIM_") || name.starts_with(".PhotoData_"))
-            && name.ends_with(".tmp")
-            || name.starts_with(".DCIM_") && name.ends_with(".part");
-        if !ours {
+        if !is_scratch(&entry.file_name().to_string_lossy()) {
             continue;
         }
 
@@ -1305,8 +1765,10 @@ fn sweep(destination: &Path) {
 pub enum Copied {
     /// Fetched from the phone.
     Fetched,
-    /// Already on disk under the name this layout gives it, so nothing was
-    /// fetched — but the folder had not recorded it, and now can.
+    /// Fetched, but the disk would not take its date, and says why. It is
+    /// kept: the folder knows it by its key, and the photo is whole.
+    Undated(String),
+    /// The same bytes were already on disk, and the folder can record them.
     Already,
 }
 
@@ -1329,6 +1791,23 @@ pub enum Failed {
     /// character Windows refuses, or more of them than a name may have. No
     /// other try will change it, and every other file has a name of its own.
     Name,
+    /// Broken off by Stop. Not a failure, and not worth another go.
+    Stopped,
+}
+
+impl Failed {
+    /// Why, as the report says it.
+    fn reason(self) -> String {
+        match self {
+            Failed::File(reason) | Failed::Folder(reason) => reason,
+            Failed::Full => "the disk is full".into(),
+            Failed::TooLarge => {
+                "too large for this drive: FAT32 drives hold files up to 4 GB".into()
+            }
+            Failed::Name => "its name cannot be used for a file in this folder".into(),
+            Failed::Stopped => "stopped".into(),
+        }
+    }
 }
 
 /// Anything the folder end of a copy says is the end of the run.
@@ -1351,23 +1830,14 @@ impl<T> Local<T> for Result<T, std::io::Error> {
     }
 }
 
-/// Where a file is to land in the folder, or that the folder has it.
-#[derive(Debug, PartialEq)]
-pub enum Landing {
-    /// On disk already, under a name this folder gives or gave it.
-    Already,
-    /// To be fetched to this path, whose folder is there.
-    At(PathBuf),
-}
-
-/// Where this file goes in the folder: its name by the layout, in the place
-/// the folder keeps hidden photos if it is one.
-pub fn landing(
-    file: &Media,
-    destination: &Path,
-    layout: &str,
-    hidden: Hidden,
-) -> Result<Landing, Failed> {
+pub async fn copy(afc: &mut AfcClient, file: &Media, job: &Job) -> Result<Copied, Failed> {
+    let Job {
+        destination,
+        layout,
+        streamed,
+        held,
+        ..
+    } = job;
     let name = &file.name;
     let rendered = render(layout, name, file.taken.naive_local());
 
@@ -1389,85 +1859,59 @@ pub fn landing(
         });
     }
 
-    // A hidden photo goes where the folder keeps those; any other file, and
-    // every file in a folder that keeps them with the rest, where the layout
-    // says.
-    let target = destination.join(placed(&rendered, file.hidden, hidden));
+    let target = job.placed(file, &rendered);
 
-    // The name is derived from the file, so a file we copied before lands on
-    // the name it already has. Size alone is not enough to say it is the same
-    // file — two shots can share a name and a size under the {name} layout —
-    // so the time has to match too, and we set that on every copy.
-    // The CLI and 0.1.0 named and dated a file by when it was written on the
-    // phone, in this computer's zone, so a folder they filled has it under
-    // that name. A Live Photo's clip was named by its still's time, which is
-    // not known here.
+    // The CLI named and dated a file by when it was written on the phone, in
+    // this computer's zone, so a folder it filled has it under that name: a
+    // Live Photo's clip too. (0.1.0 named a clip by its still's time; its
+    // folders know their files by key.)
     let named_before = destination.join(render(layout, name, here(file.mtime).naive_local()));
 
     // The folder may also have it where another answer about hidden photos
-    // put it: imported before the photo was hidden, or before the folder was
-    // told to keep hidden photos apart. It is the same file there, and a
-    // second copy helps nobody. Where this answer puts it is one of those
-    // places.
-    let anywhere = Hidden::ALL
-        .iter()
-        .any(|other| holds(&destination.join(other.places(&rendered)), file));
-
-    if anywhere || (!file.is_live_video() && holds(&named_before, file)) {
-        return Ok(Landing::Already);
+    // put it: before the photo was hidden, or before they were kept apart. It
+    // is the same photo there, and a second copy helps nobody.
+    let mut looked = Vec::new();
+    for path in [target.clone(), named_before].into_iter().chain(
+        Place::ALL
+            .iter()
+            .map(|place| destination.join(place.of(&rendered))),
+    ) {
+        if looked.contains(&path) {
+            continue;
+        }
+        if holds(afc, &path, file, job).await? {
+            return Ok(Copied::Already);
+        }
+        looked.push(path);
     }
 
     // A layout with slashes in it means folders that may not exist yet. Made
-    // only for a file that is going to be fetched, so a Hidden folder is
-    // never made and left empty.
+    // only for a file that is fetched, so no Hidden folder is left empty.
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).on_disk("cannot make the folder")?;
     }
 
-    Ok(Landing::At(target))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn copy(
-    afc: &mut AfcClient,
-    file: &Media,
-    destination: &Path,
-    layout: &str,
-    hidden: Hidden,
-    cancel: &AtomicBool,
-    streamed: &AtomicU64,
-    held: &Mutex<u64>,
-) -> Result<Copied, Failed> {
-    let target = match landing(file, destination, layout, hidden)? {
-        Landing::Already => return Ok(Copied::Already),
-        Landing::At(target) => target,
-    };
+    // The disk has refused a file this large already: FAT32 stops at 4 GB.
+    if file.size > u64::from(u32::MAX) && job.too_large.load(Ordering::Relaxed) {
+        return Err(Failed::TooLarge);
+    }
 
     // Room for this file beside the ones still arriving, held until it is
     // whole or gone. While they arrive it waits for them: what they land is
     // what the room is, and they may be smaller than they promised. Alone, a
     // file that does not fit does not fit.
     let mut room_held = loop {
-        match Held::take(held, room(destination), file.size) {
+        match Claim::take(held, room(destination), file.size) {
             Ok(room_held) => break room_held,
             Err(arriving) if arriving > 0 => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Failed::File("stopped".into()));
+                if job.stopped() {
+                    return Err(Failed::Stopped);
                 }
                 tokio::time::sleep(BACKOFF).await;
             }
             Err(_) => return Err(Failed::Full),
         }
     };
-
-    // One file, one scratch name. Two workers can render one final name — the
-    // {name} layout gives IMG_0001.HEIC to a shot in every folder on the phone —
-    // and a name that was only asked about is still free when the bytes arrive.
-    // So the scratch name is where the file lives on the phone, which nothing
-    // else shares, and the real name is taken once there is a whole file for it.
-    // It sits at the top of the folder, where the next run looks for leftovers,
-    // whatever subfolder the layout puts the file in.
-    let partial = destination.join(scratch_name(&file.path));
 
     // Nothing half-written survives a failure. `Partial` removes the file on
     // any early return, and is disarmed once the rename has happened.
@@ -1481,7 +1925,9 @@ pub async fn copy(
         }
     }
 
+    let (partial, sink) = new_scratch(destination).on_disk("cannot write the file")?;
     let mut clean = Partial(Some(&partial));
+    let sink = tokio::fs::File::from_std(sink);
 
     let mut handle = within(
         "cannot open the file on the iPhone",
@@ -1495,14 +1941,12 @@ pub async fn copy(
     // panicked worker in a dev build and a leaked descriptor in the one we
     // ship — and either way a file that is never reported.
     let read: Result<u64, Failed> = async {
-        let mut sink = tokio::fs::File::create(&partial)
-            .await
-            .on_disk("cannot write the file")?;
+        let mut sink = sink;
         loop {
             // Between files is too late to stop when the file is a four-gigabyte
             // video. What has arrived of it goes when `Partial` does.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Failed::File("stopped".into()));
+            if job.stopped() {
+                return Err(Failed::Stopped);
             }
 
             let bytes = within("cannot read the file", handle.read_n(CHUNK))
@@ -1556,49 +2000,108 @@ pub async fn copy(
     }
 
     // Only a whole file gets the real name.
-    let target = claim(target)?;
+    let target = job.claim(file, target)?;
 
-    if let Err(reason) = fs::rename(&partial, &target).on_disk("cannot rename the file") {
+    // A rename refused for a moment, as Windows does while a scanner has the
+    // file open, is tried again here, so the file is not fetched again; one
+    // still refused is this file's failure.
+    let mut renamed = fs::rename(&partial, &target);
+    for _ in 0..3 {
+        if renamed.is_ok() {
+            break;
+        }
+        tokio::time::sleep(BACKOFF).await;
+        renamed = fs::rename(&partial, &target);
+    }
+    if let Err(e) = renamed {
         // The name was reserved for a file that never made it.
         let _ = fs::remove_file(&target);
-        return Err(reason);
+        return Err(Failed::File(format!("cannot rename the file: {e}")));
     }
 
     clean.0 = None;
 
-    // The photo is from when it was taken, not from when it was copied. Set on
-    // the real name: a scratch file with an old date looks abandoned to the
-    // sweep of another window. A file left with today's date is not one the
-    // next run can recognise as already here, so it does not stay; the next
-    // try fetches it again.
-    if let Err(e) = stamp(&target, file.taken) {
-        let _ = fs::remove_file(&target);
-        return Err(Failed::File(format!(
-            "cannot set the date of the file: {e}"
-        )));
-    }
-
-    Ok(Copied::Fetched)
-}
-
-/// A file's name in the folder, with the folder's answer about hidden
-/// photos: only a hidden one is moved by it.
-pub fn placed(rendered: &str, is_hidden: bool, hidden: Hidden) -> String {
-    if is_hidden {
-        hidden.places(rendered)
-    } else {
-        rendered.to_string()
+    // A disk that will not take a date still keeps the whole photo.
+    match stamp(&target, file.taken) {
+        Ok(()) => Ok(Copied::Fetched),
+        Err(e) => Ok(Copied::Undated(e.to_string())),
     }
 }
 
-/// Whether this file on disk is that one from the phone: the same size, and
-/// dated with either of its times to the second.
-fn holds(path: &Path, file: &Media) -> bool {
+/// Whether this file on disk is that one from the phone: the same bytes. An
+/// edit can keep its time and size while its bytes change, so only a file
+/// that `may_hold` it is read, and what is read counts as streamed.
+async fn holds(afc: &mut AfcClient, path: &Path, file: &Media, job: &Job) -> Result<bool, Failed> {
+    if !may_hold(path, file) {
+        return Ok(false);
+    }
+    let Ok(mut local) = tokio::fs::File::open(path).await else {
+        return Ok(false);
+    };
+    let mut remote = within(
+        "cannot open the file on the iPhone",
+        afc.open(&*file.path, AfcFopenMode::RdOnly),
+    )
+    .await
+    .map_err(Failed::File)?;
+
+    let same = async {
+        let mut remaining = file.size;
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            if job.stopped() {
+                return Err(Failed::Stopped);
+            }
+            let bytes = within("cannot read the file", remote.read_n(CHUNK))
+                .await
+                .map_err(Failed::File)?;
+            job.streamed
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            if bytes.is_empty() {
+                return Ok(remaining == 0 && next_is(&mut local, &mut buffer, &bytes).await);
+            }
+            let Some(left) = remaining.checked_sub(bytes.len() as u64) else {
+                return Ok(false);
+            };
+            if !next_is(&mut local, &mut buffer, &bytes).await {
+                return Ok(false);
+            }
+            remaining = left;
+        }
+    }
+    .await;
+    let closed = within("cannot close the file", remote.close())
+        .await
+        .map_err(Failed::File);
+    let same = same?;
+    closed?;
+    Ok(same)
+}
+
+/// Whether the file on disk goes on with these bytes; with none, whether it
+/// ends here.
+async fn next_is(local: &mut (impl AsyncRead + Unpin), buffer: &mut [u8], bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return matches!(local.read(&mut buffer[..1]).await, Ok(0));
+    }
+    let local_bytes = &mut buffer[..bytes.len()];
+    local.read_exact(local_bytes).await.is_ok() && local_bytes == bytes
+}
+
+/// Whether this file on disk can be that one from the phone: the same size,
+/// and dated with either of its times to the second. FAT32 keeps a date in
+/// steps of two seconds, rounded down, so the even second below counts too.
+fn may_hold(path: &Path, file: &Media) -> bool {
     fs::metadata(path).is_ok_and(|on_disk| {
-        on_disk.len() == file.size
+        on_disk.is_file()
+            && on_disk.len() == file.size
             && on_disk.modified().is_ok_and(|when| {
                 let second = chrono::DateTime::<chrono::Utc>::from(when).timestamp();
-                second == file.taken.timestamp() || second == file.mtime.and_utc().timestamp()
+                [file.taken.timestamp(), file.mtime.and_utc().timestamp()]
+                    .into_iter()
+                    // FAT32 keeps even seconds: macOS and Linux round down,
+                    // Windows up.
+                    .any(|wanted| (second - wanted).abs() <= 1)
             })
     })
 }
@@ -1608,7 +2111,7 @@ fn holds(path: &Path, file: &Media) -> bool {
 /// settable creation date. Windows asks only for the right to change its
 /// attributes: asking to write it is refused while OneDrive, the indexer or
 /// a virus scanner has the new file open.
-fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
+pub fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
     let mut options = fs::File::options();
     options.write(true);
 
@@ -1633,12 +2136,12 @@ fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::R
 /// until it is whole or gone.
 /// `held` is what the files arriving have still to write: what they have
 /// written, the room on the disk already counts.
-struct Held<'a> {
+struct Claim<'a> {
     held: &'a Mutex<u64>,
     left: u64,
 }
 
-impl<'a> Held<'a> {
+impl<'a> Claim<'a> {
     /// Err when the file does not fit beside the ones arriving, with what
     /// they have still to write: none, and it does not fit at all.
     fn take(held: &'a Mutex<u64>, room: u64, size: u64) -> Result<Self, u64> {
@@ -1660,51 +2163,61 @@ impl<'a> Held<'a> {
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for Claim<'_> {
     fn drop(&mut self) {
         *self.held.lock().unwrap_or_else(|e| e.into_inner()) -= self.left;
     }
 }
 
-/// A name nothing else has taken, suffixed _1, _2 and so on. Taken by making
-/// the file, not by finding the name free: two workers asking the same question
-/// a moment apart both hear yes, and the second one lands on the first one's
-/// photo. Creating it is the question and the answer in one step.
+/// A name nothing else has taken, suffixed _1, _2 and so on.
 pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
-    let stem = target
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let extension = target.extension().map(|e| e.to_string_lossy().into_owned());
-
     for n in 0.. {
-        let candidate = match n {
-            0 => target.clone(),
-            n => {
-                let mut name = format!("{stem}_{n}");
-
-                if let Some(extension) = &extension {
-                    name.push('.');
-                    name.push_str(extension);
-                }
-
-                target.with_file_name(name)
-            }
-        };
-
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).on_disk("cannot write the file"),
+        if let Some(name) = take(suffixed(&target, n))? {
+            return Ok(name);
         }
     }
 
     unreachable!()
+}
+
+/// The name, or None when something else has it. Taken by making the file,
+/// not by finding the name free: two workers asking the same question a
+/// moment apart both hear yes, and the second one lands on the first one's
+/// photo. Creating it is the question and the answer in one step.
+fn take(name: PathBuf) -> Result<Option<PathBuf>, Failed> {
+    reserve(&name)
+        .map(|taken| taken.then_some(name))
+        .on_disk("cannot write the file")
+}
+
+/// Make the file, if nothing is there: whether the name is ours now.
+pub fn reserve(name: &Path) -> std::io::Result<bool> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(name)
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The name with `_n` before its extension: the n-th to want it. The first
+/// keeps it as it is.
+pub fn suffixed(target: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        return target.to_path_buf();
+    }
+
+    let mut name = target.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("_{n}"));
+    if let Some(extension) = target.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+
+    target.with_file_name(name)
 }
 
 pub const RETRY: Duration = Duration::from_secs(1);
@@ -1775,21 +2288,20 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
     // USBMUXD_SOCKET_ADDRESS moves every connection, as it does for
     // libimobiledevice's tools.
     let addr = UsbmuxdAddr::from_env_var().doing("bad usbmuxd address")?;
-    let mut muxer = tokio::time::timeout(PATIENCE, addr.connect(0))
-        .await
-        .map_err(|_| "usbmuxd did not answer".to_string())?
-        .doing("usbmuxd is unreachable")?;
+    let mut muxer = within("usbmuxd is unreachable", addr.connect(0)).await?;
     // usbmuxd replays an Attached for every device already plugged in, so this
     // reports the current state before it reports any change.
-    let mut events = tokio::time::timeout(PATIENCE, muxer.listen())
-        .await
-        .map_err(|_| "usbmuxd did not answer".to_string())?
-        .doing("usbmuxd is unreachable")?;
+    let mut events = within("usbmuxd is unreachable", muxer.listen()).await?;
     heard(app, Devices::Listed(Vec::new()));
 
     // Each attached phone with its status once known. Asks run beside this
     // loop, so an unplug is heard while a phone is still being asked.
-    let mut roster: Vec<(u32, Option<Device>, AbortHandle)> = Vec::new();
+    struct Attached {
+        id: u32,
+        status: Option<Device>,
+        asking: AbortHandle,
+    }
+    let mut roster: Vec<Attached> = Vec::new();
     let mut asks = JoinSet::new();
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let mut check = tokio::time::interval(SILENT);
@@ -1804,6 +2316,9 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
                 alone = roster.is_empty() && iphone_on_usb();
                 if was && alone {
                     heard(app, Devices::Unavailable { reason: "usbmuxd lists no iPhone, but one is plugged in".into() });
+                } else if was && roster.is_empty() {
+                    // Unplugged while usbmuxd stays quiet: nothing to see.
+                    heard(app, Devices::Listed(Vec::new()));
                 }
                 continue;
             }
@@ -1814,14 +2329,17 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
                 Some(Ok(UsbmuxdListenEvent::Connected(device)))
                     if device.connection_type != Connection::Usb => continue,
                 Some(Ok(UsbmuxdListenEvent::Connected(device))) => {
-                    let id = device.device_id;
-                    roster.push((id, None, asks.spawn(ask(device, answer.clone()))));
+                    roster.push(Attached {
+                        id: device.device_id,
+                        status: None,
+                        asking: asks.spawn(ask(device, answer.clone())),
+                    });
                     continue;
                 }
-                Some(Ok(UsbmuxdListenEvent::Disconnected(id))) => roster.retain(|(attached, _, asking)| {
-                    let stays = *attached != id;
+                Some(Ok(UsbmuxdListenEvent::Disconnected(id))) => roster.retain(|attached| {
+                    let stays = attached.id != id;
                     if !stays {
-                        asking.abort();
+                        attached.asking.abort();
                     }
                     stays
                 }),
@@ -1831,13 +2349,13 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
             Some((id, status)) = answers.recv() => {
                 // usbmuxd gives a new id on every attach, so an answer from a
                 // phone that has left finds nothing here.
-                let Some(entry) = roster.iter_mut().find(|(attached, ..)| *attached == id) else {
+                let Some(entry) = roster.iter_mut().find(|attached| attached.id == id) else {
                     continue;
                 };
                 if let Device::Waiting { need: Need::Failed { reason }, .. } = &status {
                     crate::note(app, &format!("cannot connect to the iPhone: {reason}"));
                 }
-                entry.1 = Some(status);
+                entry.status = Some(status);
             }
         }
 
@@ -1849,7 +2367,7 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
             Devices::Listed(
                 roster
                     .iter()
-                    .filter_map(|(_, status, _)| status.clone())
+                    .filter_map(|attached| attached.status.clone())
                     .collect(),
             ),
         );
@@ -1861,7 +2379,7 @@ fn heard(app: &AppHandle, devices: Devices) {
     if let Devices::Unavailable { reason } = &devices {
         crate::note(app, &format!("cannot see iPhones: {reason}"));
     }
-    follow(app, with(app, |state| state.devices(devices)))
+    follow(app, with(app, |state| state.heard(devices)))
 }
 
 /// Ask one phone for its status, and again while a person can still answer it
@@ -1936,12 +2454,9 @@ pub async fn describe(device: &UsbmuxdDevice) -> Result<(String, String), Need> 
 
     if let Some(refused) = refused {
         // Trusted, but locked: the same ask as a locked phone that has not
-        // paired yet, not a failure.
-        if matches!(refused, IdeviceError::PasswordProtected) {
-            return Err(Need::Unlock);
-        }
+        // paired yet, not a failure. Only an unknown host goes on to pair.
         if !matches!(refused, IdeviceError::InvalidHostID) {
-            return Err(format!("lockdown refused the session: {refused}").into());
+            return Err(refusal("lockdown refused the session", refused));
         }
 
         let pairing = trust(device).await?;
@@ -2018,8 +2533,7 @@ fn need_of(refused: Option<IdeviceError>) -> Need {
         // Refused: the phone asks again only after a replug.
         Some(IdeviceError::UserDeniedPairing) => Need::Replug,
         // A locked phone cannot show the prompt.
-        Some(IdeviceError::PasswordProtected) => Need::Unlock,
-        Some(e) => format!("the iPhone would not pair: {e}").into(),
+        Some(e) => refusal("the iPhone would not pair", e),
     }
 }
 
@@ -2092,19 +2606,19 @@ mod tests {
         let held = Mutex::new(0);
 
         // More than the disk can give, with nothing arriving: it does not fit.
-        assert_eq!(Held::take(&held, 100, 101).err(), Some(0));
+        assert_eq!(Claim::take(&held, 100, 101).err(), Some(0));
         assert_eq!(*held.lock().unwrap(), 0);
 
         // Two files that fit only one at a time: the second is told what the
         // first has still to write, and waits.
-        let mut first = Held::take(&held, 100, 51).expect("fits alone");
-        assert_eq!(Held::take(&held, 100, 51).err(), Some(51));
+        let mut first = Claim::take(&held, 100, 51).expect("fits alone");
+        assert_eq!(Claim::take(&held, 100, 51).err(), Some(51));
 
         // What it writes leaves the hold and shows in the disk's room instead,
         // so it is not counted twice.
         first.wrote(31);
         assert_eq!(*held.lock().unwrap(), 20);
-        let second = Held::take(&held, 100 - 31, 49).expect("fits beside it");
+        let second = Claim::take(&held, 100 - 31, 49).expect("fits beside it");
         drop(first);
         assert_eq!(*held.lock().unwrap(), 49);
         drop(second);
@@ -2113,12 +2627,12 @@ mod tests {
 
     #[test]
     fn a_file_is_lost_only_while_the_run_goes_on() {
-        let mut lost = Lost::default();
-        lost.add("IMG_0001.HEIC", "timed out".into(), false);
-        lost.add("IMG_0002.HEIC", "gone".into(), false);
-        lost.add("IMG_0003.HEIC", "stopped".into(), true);
+        let mut lost = Tally::new(&[], false);
+        lost.lose("IMG_0001.HEIC", "timed out".into(), false);
+        lost.lose("IMG_0002.HEIC", "gone".into(), false);
+        lost.lose("IMG_0003.HEIC", "stopped".into(), true);
 
-        let trouble = lost.trouble().expect("two were lost");
+        let trouble = lost.report("", 0, false).trouble.expect("two were lost");
         assert_eq!(
             trouble.0,
             [
@@ -2127,9 +2641,50 @@ mod tests {
             ]
         );
 
-        let mut stopped = Lost::default();
-        stopped.add("a file", "the copy stopped unexpectedly".into(), true);
-        assert!(stopped.trouble().is_none());
+        let mut stopped = Tally::new(&[], false);
+        stopped.crashed(true);
+        assert!(stopped.report("", 0, true).trouble.is_none());
+    }
+
+    /// Only a hidden file goes to the folder's place for those, and a hidden
+    /// Live Photo's two files share one name there.
+    #[test]
+    fn only_a_hidden_file_goes_to_the_hidden_folder() {
+        let dir = std::env::temp_dir().join(format!("rollport-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Hidden")).unwrap();
+        let plain = Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11");
+        let hidden = |path: &str| Media {
+            hidden: true,
+            ..Media::at(path, "2026-09-02 15:04:11")
+        };
+        let still = hidden("/DCIM/100APPLE/IMG_0002.HEIC");
+        let clip = hidden("/DCIM/100APPLE/IMG_0002.MOV");
+        let files = vec![plain.clone(), still.clone(), clip.clone()];
+        let job = Job::new("", &dir, "{name}", Place::Folder, files, Arc::default());
+
+        assert_eq!(job.placed(&plain, "a/b.jpg"), dir.join("a/b.jpg"));
+        assert_eq!(job.placed(&still, "a/b.jpg"), dir.join("Hidden/a/b.jpg"));
+
+        // The clip's name is taken in the Hidden folder, so neither has it.
+        fs::write(dir.join("Hidden/IMG_0002.MOV"), b"another").unwrap();
+        for file in [&still, &clip] {
+            let named = job.claim(file, job.placed(file, &file.name)).unwrap();
+            let name = file.name.replace('.', "_1.");
+            assert_eq!(named, dir.join("Hidden").join(name));
+        }
+
+        // Nor is it one of the prints of an import that keeps it apart.
+        let media = [plain, still];
+        let mut tally = Tally::new(&media, true);
+        for file in &media {
+            tally.land(file, Ok(Copied::Fetched), false, |_| Ok(()));
+        }
+        assert_eq!(tally.latest.as_ref().unwrap().name, "IMG_0001.HEIC");
+        let report = tally.report("", 0, false);
+        assert_eq!((report.imported, report.newest.len()), (2, 1));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Learned on real phones; each answer is a different thing to tell the
@@ -2162,9 +2717,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
+        // Busy is not broken: None, not an error.
         let first = lock_folder(&dir).unwrap();
-        assert!(first.is_some());
-        assert!(lock_folder(&dir).is_err());
+        assert!(matches!(first, Some(Some(_))));
+        assert!(lock_folder(&dir).unwrap().is_none());
 
         drop(first);
         assert!(lock_folder(&dir).unwrap().is_some());
@@ -2189,6 +2745,7 @@ mod tests {
                 End::Stopped => "stopped",
                 End::Done => "done",
                 End::Unplugged => "unplugged",
+                End::Busy => "busy",
             };
             assert_eq!(said, end);
         }
@@ -2279,6 +2836,89 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A Live Photo's still and clip keep one name, whichever of the two
+    /// finds its own taken, also when two Live Photos of one name arrive in
+    /// the same run (the camera starts again at IMG_0001 after IMG_9999).
+    #[test]
+    fn a_live_photo_keeps_one_name_when_one_is_taken() {
+        let dir = std::env::temp_dir().join(format!("rollport-pair-{}", std::process::id()));
+        let named = |job: &Job, file: &Media| {
+            let name = job.claim(file, dir.join(&file.name)).unwrap();
+            name.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let pair = |folder: &str| {
+            [
+                tallied("IMG_0001.HEIC", Kind::LivePhoto),
+                tallied("IMG_0001.MOV", Kind::LiveVideo),
+            ]
+            .map(|file| Media {
+                path: file.path.replace("100APPLE", folder),
+                ..file
+            })
+        };
+
+        for (taken, first) in [("IMG_0001.MOV", 0), ("IMG_0001.HEIC", 1)] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            // Something else, of another size.
+            fs::write(dir.join(taken), [0; 7]).unwrap();
+
+            let files = pair("100APPLE");
+            let job = Job::new(
+                "",
+                &dir,
+                "{name}",
+                Place::With,
+                files.to_vec(),
+                Arc::default(),
+            );
+            let second = 1 - first;
+            assert_eq!(
+                named(&job, &files[first]),
+                files[first].name.replace(".", "_1.")
+            );
+            assert_eq!(
+                named(&job, &files[second]),
+                files[second].name.replace(".", "_1.")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let [a_still, a_clip] = pair("100APPLE");
+        let [b_still, b_clip] = pair("110APPLE");
+        let all = vec![
+            a_still.clone(),
+            a_clip.clone(),
+            b_still.clone(),
+            b_clip.clone(),
+        ];
+        let job = Job::new("", &dir, "{name}", Place::With, all, Arc::default());
+        assert_eq!(named(&job, &a_still), "IMG_0001.HEIC");
+        assert_eq!(named(&job, &b_clip), "IMG_0001_1.MOV");
+        assert_eq!(named(&job, &a_clip), "IMG_0001.MOV");
+        assert_eq!(named(&job, &b_still), "IMG_0001_1.HEIC");
+
+        // The still is already in the folder from a run that was not
+        // recorded: the clip lands beside it.
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let [still, clip] = pair("100APPLE");
+        fs::write(dir.join(&still.name), [0; 1]).unwrap();
+        stamp(&dir.join(&still.name), still.taken).unwrap();
+        let job = Job::new(
+            "",
+            &dir,
+            "{name}",
+            Place::With,
+            vec![still, clip.clone()],
+            Arc::default(),
+        );
+        assert_eq!(named(&job, &clip), "IMG_0001.MOV");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A refusal is answered on the phone only after a replug: asking again
     /// would put a new Trust prompt on it every few seconds.
     #[test]
@@ -2314,7 +2954,7 @@ mod tests {
             file("/DCIM/102APPLE/IMG_0003.MOV"),
         ];
 
-        mark_live_videos(&mut media);
+        mark_live_videos(&mut media, None);
 
         let kinds: Vec<Kind> = media.iter().map(|file| file.kind).collect();
         // Only the .mov sharing a name with an image in its own folder, and
@@ -2338,13 +2978,14 @@ mod tests {
     #[test]
     fn a_live_photo_clip_is_named_and_dated_with_its_still() {
         let file = |path: &str, at: &str| Media {
+            hidden: false,
+            favorite: false,
             path: path.into(),
             name: name_of(path).into(),
             size: 1,
             mtime: when(at),
             taken: when(at).and_utc().fixed_offset(),
             kind: Kind::Photo,
-            hidden: false,
         };
 
         let mut media = vec![
@@ -2353,7 +2994,7 @@ mod tests {
             file("/DCIM/100APPLE/IMG_0002.MOV", "2026-09-03 00:00:02"),
         ];
 
-        mark_live_videos(&mut media);
+        mark_live_videos(&mut media, None);
 
         let layout = "{mtime:%Y-%m-%d_%H-%M-%S}_{name}";
         let names: Vec<String> = media
@@ -2398,10 +3039,60 @@ mod tests {
                  (7, 'DCIM/100APPLE', 'IMG_0007.HEIC', 810000000, 0, 'b', 2, 0, 0),
                  (8, 'DCIM/100APPLE', 'IMG_0008.MP4', 810000000, 0, NULL, 0, 103, 0);
              INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES
-                 (1, 1, 32400), (2, 2, 3600), (3, 3, NULL), (4, 4, 3600);",
+                 (1, 1, 32400), (2, 2, 3600), (3, 3, NULL), (4, 4, 3600);
+             ALTER TABLE ZASSET ADD COLUMN ZHIDDEN INTEGER;",
         )
         .unwrap();
         path
+    }
+
+    /// The copy is opened read-only, and still sees what sits in its -wal.
+    #[test]
+    fn photos_read_what_its_wal_holds() {
+        let dir = std::env::temp_dir().join(format!("rollport-wal-test-{}", std::process::id()));
+        let copy = dir.join("copy");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&copy).unwrap();
+
+        let path = dir.join("Photos.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
+                 ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP);
+             CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY,
+                 ZASSET INTEGER, ZTIMEZONEOFFSET INTEGER);
+             INSERT INTO ZASSET VALUES (1, 'DCIM/100APPLE', 'IMG_0001.HEIC', 810000000);
+             ALTER TABLE ZASSET ADD COLUMN ZHIDDEN INTEGER;",
+        )
+        .unwrap();
+        // As the phone has them: the database and its -wal, no -shm.
+        fs::copy(&path, copy.join("Photos.sqlite")).unwrap();
+        fs::copy(
+            dir.join("Photos.sqlite-wal"),
+            copy.join("Photos.sqlite-wal"),
+        )
+        .unwrap();
+        drop(db);
+
+        let (known, _) = read_photos(&copy.join("Photos.sqlite")).unwrap();
+        // Opened read-only: a read-write close folds the -wal in and deletes
+        // it, which a database in use by Photos must never see.
+        let kept = copy.join("Photos.sqlite-wal").exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(known.contains_key("/DCIM/100APPLE/IMG_0001.HEIC"));
+        assert!(kept, "the copy's -wal was folded in");
+    }
+
+    /// A locked phone is unlocked; any other refusal is a failure.
+    #[test]
+    fn a_locked_phone_is_told_apart_from_a_failure() {
+        assert_eq!(refusal("x", IdeviceError::PasswordProtected), Need::Unlock);
+        assert_eq!(refusal("x", IdeviceError::DeviceLocked), Need::Unlock);
+        assert!(matches!(
+            refusal("cannot read", IdeviceError::UserDeniedPairing),
+            Need::Failed { .. }
+        ));
     }
 
     #[test]
@@ -2410,14 +3101,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let known = read_photos(&photos_sqlite(&dir)).unwrap();
+        let (known, available) = read_photos(&photos_sqlite(&dir)).unwrap();
         let _ = fs::remove_dir_all(&dir);
+        assert!(!available);
 
         let at = |text: &str, kind, edited| Known::Taken {
-            taken: chrono::DateTime::parse_from_rfc3339(text).unwrap(),
+            hidden: false,
+            favorite: false,
+            taken: Some(chrono::DateTime::parse_from_rfc3339(text).unwrap()),
             kind,
             edited,
-            hidden: false,
         };
 
         // 810000000 seconds after 2001-01-01 is 2026-09-02 00:00:00 UTC.
@@ -2443,15 +3136,19 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(known["/DCIM/100APPLE/IMG_0004.HEIC"], Known::Hidden);
+        assert_eq!(known["/DCIM/100APPLE/IMG_0004.HEIC"], Known::Unshown);
         // A burst: the picked frame, and one that was not.
         assert!(matches!(
             known["/DCIM/100APPLE/IMG_0006.HEIC"],
             Known::Taken { .. }
         ));
-        assert_eq!(known["/DCIM/100APPLE/IMG_0007.HEIC"], Known::Hidden);
+        assert_eq!(known["/DCIM/100APPLE/IMG_0007.HEIC"], Known::Unshown);
         // No zone: the same instant, in this machine's zone.
-        let Known::Taken { taken: no_zone, .. } = known["/DCIM/100APPLE/IMG_0003.PNG"] else {
+        let Known::Taken {
+            taken: Some(no_zone),
+            ..
+        } = known["/DCIM/100APPLE/IMG_0003.PNG"]
+        else {
             panic!("a photo with no zone is still dated")
         };
         assert_eq!(no_zone.timestamp(), 810_000_000 + APPLE_EPOCH);
@@ -2461,6 +3158,30 @@ mod tests {
 
     /// Before iOS 14 the table was ZGENERICASSET, and an old database lacks
     /// columns a new one has. What it has is still read.
+    /// Read as empty, a missing Hidden column would import every hidden photo
+    /// into a folder that leaves them on the iPhone.
+    #[test]
+    fn photos_without_a_hidden_column_is_not_read() {
+        let dir =
+            std::env::temp_dir().join(format!("rollport-unhidden-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Photos.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ZGENERICASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
+                     ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP);
+                 INSERT INTO ZGENERICASSET VALUES
+                     (1, 'DCIM/100APPLE', 'IMG_0001.HEIC', 810000000);",
+            )
+            .unwrap();
+
+        let read = read_photos(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(read.is_err());
+    }
+
     #[test]
     fn an_older_iphones_photos_still_dates_its_files() {
         let dir = std::env::temp_dir().join(format!("rollport-old-test-{}", std::process::id()));
@@ -2474,18 +3195,20 @@ mod tests {
                      ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP, ZKINDSUBTYPE INTEGER,
                      ZHASADJUSTMENTS INTEGER);
                  INSERT INTO ZGENERICASSET VALUES
-                     (1, 'DCIM/100APPLE', 'IMG_0001.PNG', 810000000, 10, 1);",
+                     (1, 'DCIM/100APPLE', 'IMG_0001.PNG', 810000000, 10, 1);
+                 ALTER TABLE ZGENERICASSET ADD COLUMN ZHIDDEN INTEGER;",
             )
             .unwrap();
 
-        let known = read_photos(&path).unwrap();
+        let (known, available) = read_photos(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
+        assert!(!available);
 
         let Known::Taken {
-            taken,
+            taken: Some(taken),
             kind,
             edited,
-            hidden,
+            ..
         } = known["/DCIM/100APPLE/IMG_0001.PNG"]
         else {
             panic!("an old database still dates its photos")
@@ -2493,8 +3216,6 @@ mod tests {
         assert_eq!(taken.timestamp(), 810_000_000 + APPLE_EPOCH);
         assert_eq!(kind, Some(Kind::Screenshot));
         assert!(edited);
-        // An iOS whose record has no such column hides nothing.
-        assert!(!hidden);
     }
 
     /// With iCloud Photos, the originals of photos from other devices that
@@ -2518,11 +3239,12 @@ mod tests {
                      (3, 'PhotoData/CPLAssets/group7', 'E5F6.JPG', 810000000, 0),
                      (4, 'PhotoData/Sync/100SYNCD', 'IMG_0001.JPG', 810000000, 1);
                  INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES
-                     (1, 1, 'IMG_1234.JPG'), (2, 2, NULL);",
+                     (1, 1, 'IMG_1234.JPG'), (2, 2, NULL);
+                 ALTER TABLE ZASSET ADD COLUMN ZHIDDEN INTEGER;",
             )
             .unwrap();
 
-        let known = read_photos(&path).unwrap();
+        let (known, _) = read_photos(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
 
         let name = |path: &str| match &known[path] {
@@ -2558,11 +3280,12 @@ mod tests {
                      (4, 'PhotoData/CPLAssets/group1', 'D4.JPG', 810000000, 1);
                  INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES
                      (1, 1, 'what?.jpg'), (2, 2, '2024:05:01 party.jpg'),
-                     (3, 3, '../../outside.jpg'), (4, 4, '...');",
+                     (3, 3, '../../outside.jpg'), (4, 4, '...');
+                 ALTER TABLE ZASSET ADD COLUMN ZHIDDEN INTEGER;",
             )
             .unwrap();
 
-        let known = read_photos(&path).unwrap();
+        let (known, _) = read_photos(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
 
         let name = |path: &str| match &known[path] {
@@ -2581,256 +3304,45 @@ mod tests {
         );
         // Nothing left of it: the name Photos gave the file.
         assert_eq!(name("/PhotoData/CPLAssets/group1/D4.JPG"), "D4.JPG");
-
-        for (path, known) in &known {
-            let Known::Kept { name, .. } = known else {
-                panic!("{path}")
-            };
-            for layout in ["{name}", "{taken:%Y}/{taken:%m}/{name}"] {
-                let rendered = render(layout, name, chrono::NaiveDateTime::default());
-                assert!(check_name(&rendered).is_ok(), "{rendered}");
-            }
-        }
     }
 
-    /// A name the folder cannot hold is that file's trouble, and a layout
-    /// that names nothing well is the folder's.
+    /// A name too long for the disk is that file's trouble, found when the
+    /// file is claimed, and not worth another try.
     #[test]
-    fn a_name_the_folder_cannot_hold_leaves_one_file_not_the_run() {
-        let dir = std::env::temp_dir().join(format!("rollport-badname-{}", std::process::id()));
+    #[cfg(unix)]
+    fn a_name_too_long_for_the_disk_leaves_one_file() {
+        let dir = std::env::temp_dir().join(format!("rollport-longname-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let odd = Media {
-            name: "what?.jpg".into(),
-            ..Media::at("/PhotoData/CPLAssets/group1/A1.JPG", "2026-09-02 15:04:11")
-        };
-        let plain = Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11");
+        let long = dir.join(format!("{}.jpg", "x".repeat(300)));
+        let claimed = claim(long);
+        let _ = fs::remove_dir_all(&dir);
 
-        for mode in Hidden::ALL {
-            assert!(
-                matches!(
-                    landing(&odd, &dir, "{taken:%Y}/{name}", mode),
-                    Err(Failed::Name)
-                ),
-                "{mode:?}"
-            );
-        }
-        // Not worth another try, and nothing was made for it.
+        assert!(matches!(claimed, Err(Failed::Name)), "{claimed:?}");
         assert!(!worth_again(&Err(Failed::Name)));
-        assert!(fs::read_dir(&dir).unwrap().next().is_none());
-
-        // A layout written into the folder by hand that no file can use.
-        assert!(matches!(
-            landing(&plain, &dir, "../{name}", Hidden::Include),
-            Err(Failed::Folder(_))
-        ));
-        assert!(matches!(
-            landing(&odd, &dir, "{taken:%H:%M}_{name}", Hidden::Include),
-            Err(Failed::Folder(_))
-        ));
-
-        // A name too long for the disk is found when the file is claimed.
-        #[cfg(unix)]
-        {
-            let long = dir.join(format!("{}.jpg", "x".repeat(300)));
-            assert!(matches!(claim(long), Err(Failed::Name)));
-        }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The Hidden album is a column of its own. A photo there is kept, not
-    /// deleted, so it is still a photo of the camera roll; its Live Photo
-    /// clip, which has no row, is hidden with it.
+    /// A long original's name, cut by the layout, is one the disk takes, and
+    /// so is the `_1` a second file of that name gets.
     #[test]
-    fn photos_says_which_files_are_in_the_hidden_album() {
-        let dir = std::env::temp_dir().join(format!("rollport-hidden-test-{}", std::process::id()));
+    fn a_long_name_cut_to_fit_lands_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("rollport-fitname-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Photos.sqlite");
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
-                     ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP, ZTRASHEDSTATE INTEGER,
-                     ZHIDDEN INTEGER, ZCLOUDLOCALSTATE INTEGER);
-                 CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY,
-                     ZASSET INTEGER, ZORIGINALFILENAME VARCHAR);
-                 INSERT INTO ZASSET VALUES
-                     (1, 'DCIM/100APPLE', 'IMG_0001.HEIC', 810000000, 0, 1, 0),
-                     (2, 'DCIM/100APPLE', 'IMG_0002.HEIC', 810000000, 0, 0, 0),
-                     (3, 'DCIM/100APPLE', 'IMG_0003.HEIC', 810000000, 0, NULL, 0),
-                     (4, 'DCIM/100APPLE', 'IMG_0004.HEIC', 810000000, 1, 1, 0),
-                     (5, 'PhotoData/CPLAssets/group1', 'A1B2.JPG', 810000000, 0, 1, 1),
-                     (6, 'PhotoData/CPLAssets/group1', 'C3D4.JPG', 810000000, 0, 0, 1);",
-            )
-            .unwrap();
 
-        let known = read_photos(&path).unwrap();
+        let name = format!("{}.jpg", "é".repeat(300));
+        let target = dir.join(render(
+            "{taken:%Y-%m-%d}_{name}",
+            &name,
+            when("2026-09-02 15:04:11"),
+        ));
+        let first = claim(target.clone());
+        let second = claim(target);
         let _ = fs::remove_dir_all(&dir);
 
-        let hidden = |path: &str| match &known[path] {
-            Known::Taken { hidden, .. } | Known::Kept { hidden, .. } => *hidden,
-            Known::Hidden => panic!("{path} is not shown by Photos at all"),
-        };
-        assert!(hidden("/DCIM/100APPLE/IMG_0001.HEIC"));
-        assert!(!hidden("/DCIM/100APPLE/IMG_0002.HEIC"));
-        assert!(!hidden("/DCIM/100APPLE/IMG_0003.HEIC"));
-        // Deleted from the Hidden album: gone, like anything deleted.
-        assert_eq!(known["/DCIM/100APPLE/IMG_0004.HEIC"], Known::Hidden);
-        // An original iCloud keeps on the phone says so too.
-        assert!(hidden("/PhotoData/CPLAssets/group1/A1B2.JPG"));
-        assert!(!hidden("/PhotoData/CPLAssets/group1/C3D4.JPG"));
-
-        let file = |path: &str| Media::at(path, "2026-11-02 10:00:00");
-        let mut media = vec![
-            file("/DCIM/100APPLE/IMG_0001.HEIC"),
-            file("/DCIM/100APPLE/IMG_0001.MOV"),
-            file("/DCIM/100APPLE/IMG_0002.HEIC"),
-            file("/DCIM/100APPLE/IMG_0002.MOV"),
-            file("/DCIM/100APPLE/IMG_0004.HEIC"),
-            // Photos has no row for it.
-            file("/DCIM/100APPLE/IMG_0009.JPG"),
-        ];
-        settle(&mut media, &known);
-
-        let said: Vec<(&str, bool)> = media
-            .iter()
-            .map(|file| (file.path.as_str(), file.hidden))
-            .collect();
-        assert_eq!(
-            said,
-            [
-                ("/DCIM/100APPLE/IMG_0001.HEIC", true),
-                ("/DCIM/100APPLE/IMG_0001.MOV", true),
-                ("/DCIM/100APPLE/IMG_0002.HEIC", false),
-                ("/DCIM/100APPLE/IMG_0002.MOV", false),
-                ("/DCIM/100APPLE/IMG_0009.JPG", false),
-            ]
-        );
-    }
-
-    /// Where files land for each answer, in a real folder: a hidden photo in
-    /// the folder's Hidden place, any other where it always went, and neither
-    /// fetched a second time when the folder has it under another answer.
-    #[test]
-    fn files_land_where_the_folder_keeps_them_and_only_once() {
-        let dir = std::env::temp_dir().join(format!("rollport-landing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let layout = "{taken:%Y}/{taken:%m}/{name}";
-
-        let plain = Media {
-            size: 42,
-            ..Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11")
-        };
-        let secret = Media {
-            hidden: true,
-            ..Media {
-                size: 42,
-                ..Media::at("/DCIM/100APPLE/IMG_0002.HEIC", "2026-09-02 15:04:11")
-            }
-        };
-        let at = |path: &str| Ok(Landing::At(dir.join(path)));
-
-        // A photo that is not hidden goes where the layout says, whatever
-        // the folder does with hidden ones.
-        for mode in Hidden::ALL {
-            assert_eq!(
-                landing(&plain, &dir, layout, mode).map_err(|e| format!("{e:?}")),
-                at("2026/09/IMG_0001.HEIC"),
-                "{mode:?}"
-            );
-        }
-        assert_eq!(
-            landing(&secret, &dir, layout, Hidden::Include).map_err(|e| format!("{e:?}")),
-            at("2026/09/IMG_0002.HEIC")
-        );
-        // No Hidden folder is made before a hidden photo is to be fetched.
-        assert!(!dir.join("Hidden").exists());
-        assert!(!dir.join("2026/09/Hidden").exists());
-
-        assert_eq!(
-            landing(&secret, &dir, layout, Hidden::Folder).map_err(|e| format!("{e:?}")),
-            at("Hidden/2026/09/IMG_0002.HEIC")
-        );
-        assert!(dir.join("Hidden/2026/09").is_dir());
-        assert_eq!(
-            landing(&secret, &dir, layout, Hidden::Inside).map_err(|e| format!("{e:?}")),
-            at("2026/09/Hidden/IMG_0002.HEIC")
-        );
-        assert!(dir.join("2026/09/Hidden").is_dir());
-
-        // Imported with the rest before the folder kept hidden photos apart:
-        // it is there, so it is not fetched again into the Hidden folder.
-        let before = dir.join("2026/09/IMG_0002.HEIC");
-        fs::write(&before, [0; 42]).unwrap();
-        stamp(&before, secret.taken).unwrap();
-        for mode in Hidden::ALL {
-            assert_eq!(
-                landing(&secret, &dir, layout, mode).map_err(|e| format!("{e:?}")),
-                Ok(Landing::Already),
-                "{mode:?}"
-            );
-        }
-
-        // And the other way: imported into a Hidden folder, then no longer
-        // hidden on the iPhone, or the folder now keeps them with the rest.
-        fs::remove_file(&before).unwrap();
-        for place in [
-            "Hidden/2026/09/IMG_0002.HEIC",
-            "2026/09/Hidden/IMG_0002.HEIC",
-        ] {
-            let kept = dir.join(place);
-            fs::write(&kept, [0; 42]).unwrap();
-            stamp(&kept, secret.taken).unwrap();
-            for mode in Hidden::ALL {
-                for is_hidden in [true, false] {
-                    let file = Media {
-                        hidden: is_hidden,
-                        ..secret.clone()
-                    };
-                    assert_eq!(
-                        landing(&file, &dir, layout, mode).map_err(|e| format!("{e:?}")),
-                        Ok(Landing::Already),
-                        "{place} {mode:?} {is_hidden}"
-                    );
-                }
-            }
-            fs::remove_file(&kept).unwrap();
-        }
-
-        // Another photo of the same name and size, taken at another time, is
-        // not that file.
-        let other = dir.join("2026/09/IMG_0002.HEIC");
-        fs::write(&other, [0; 42]).unwrap();
-        stamp(&other, secret.taken + chrono::Duration::seconds(5)).unwrap();
-        assert_eq!(
-            landing(&secret, &dir, layout, Hidden::Folder).map_err(|e| format!("{e:?}")),
-            at("Hidden/2026/09/IMG_0002.HEIC")
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Only a hidden photo is moved by what the folder does with those.
-    #[test]
-    fn only_a_hidden_file_goes_to_the_hidden_folder() {
-        let name = "2026/09/IMG_0001.HEIC";
-
-        for mode in Hidden::ALL {
-            assert_eq!(placed(name, false, mode), name, "{mode:?}");
-        }
-        assert_eq!(placed(name, true, Hidden::Include), name);
-        assert_eq!(
-            placed(name, true, Hidden::Folder),
-            "Hidden/2026/09/IMG_0001.HEIC"
-        );
-        assert_eq!(
-            placed(name, true, Hidden::Inside),
-            "2026/09/Hidden/IMG_0001.HEIC"
-        );
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok_and(|path| path.to_string_lossy().ends_with("_1.jpg")));
     }
 
     #[test]
@@ -2846,6 +3358,160 @@ mod tests {
         assert_eq!(
             edited_name("DSC0001.HEIC", "a/FullSizeRender.heic"),
             "DSC0001_E.HEIC"
+        );
+    }
+
+    /// Only a Live Photo's own clip shares its favorite flag. Another
+    /// folder or a movie with its own Photos record is a separate choice.
+    #[test]
+    fn favorites_follow_their_photo_and_clip() {
+        let dir = std::env::temp_dir().join(format!("rollport-favorites-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = photos_sqlite(&dir);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE ZASSET ADD COLUMN ZFAVORITE INTEGER;
+             ALTER TABLE ZASSET ADD COLUMN ZCLOUDLOCALSTATE INTEGER;
+             UPDATE ZASSET SET ZFAVORITE = 1 WHERE Z_PK IN (1, 2, 4, 5, 7);
+             UPDATE ZASSET SET ZHIDDEN = 1 WHERE Z_PK = 2;
+             UPDATE ZASSET SET ZCLOUDLOCALSTATE = 1 WHERE Z_PK = 5;
+             INSERT INTO ZASSET (ZDIRECTORY, ZFILENAME, ZFAVORITE)
+                 VALUES ('DCIM/100APPLE', 'IMG_0002.MOV', 0);",
+        )
+        .unwrap();
+        let (known, available) = read_photos(&path).unwrap();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(available);
+        assert!(matches!(
+            known["/PhotoData/CPLAssets/IMG_0005.HEIC"],
+            Known::Kept { favorite: true, .. }
+        ));
+        assert!(matches!(
+            known["/DCIM/100APPLE/IMG_0002.JPG"],
+            Known::Taken {
+                edited: true,
+                hidden: true,
+                favorite: true,
+                ..
+            }
+        ));
+        assert_eq!(known["/DCIM/100APPLE/IMG_0004.HEIC"], Known::Unshown);
+        assert_eq!(known["/DCIM/100APPLE/IMG_0007.HEIC"], Known::Unshown);
+
+        let file = |path| Media::at(path, "2026-11-02 10:00:00");
+        let mut media = vec![
+            file("/DCIM/100APPLE/IMG_0001.HEIC"),
+            file("/DCIM/100APPLE/IMG_0001.MOV"),
+            file("/DCIM/100APPLE/IMG_0001.MP4"),
+            file("/DCIM/101APPLE/IMG_0001.MOV"),
+            file("/DCIM/100APPLE/IMG_0002.JPG"),
+            file("/DCIM/100APPLE/IMG_0002.MOV"),
+            file("/DCIM/100APPLE/IMG_0003.PNG"),
+        ];
+        settle(&mut media, &known);
+        mark_live_videos(&mut media, Some(&known));
+        assert_eq!(
+            media
+                .iter()
+                .filter(|file| file.favorite)
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/DCIM/100APPLE/IMG_0001.HEIC",
+                "/DCIM/100APPLE/IMG_0001.MOV",
+                "/DCIM/100APPLE/IMG_0002.JPG",
+            ]
+        );
+    }
+
+    /// An unreadable favorite flag leaves ordinary imports and Hidden intact.
+    #[test]
+    fn a_bad_favorite_flag_disables_only_the_filter() {
+        let dir =
+            std::env::temp_dir().join(format!("rollport-bad-favorite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = photos_sqlite(&dir);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE ZASSET ADD COLUMN ZFAVORITE INTEGER;
+                 UPDATE ZASSET SET ZFAVORITE = 'unknown', ZHIDDEN = 1 WHERE Z_PK = 1;",
+            )
+            .unwrap();
+        let (known, available) = read_photos(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!available);
+        assert!(matches!(
+            known["/DCIM/100APPLE/IMG_0001.HEIC"],
+            Known::Taken {
+                favorite: false,
+                hidden: true,
+                taken: Some(_),
+                ..
+            }
+        ));
+    }
+
+    /// The Hidden album is a column of its own. A photo there is kept, not
+    /// deleted, so it is still part of the camera roll; its Live Photo clip,
+    /// which has no row, is hidden with it.
+    #[test]
+    fn photos_says_which_files_are_in_the_hidden_album() {
+        let dir = std::env::temp_dir().join(format!("rollport-hidden-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Photos.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR,
+                     ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP, ZHIDDEN INTEGER,
+                     ZCLOUDLOCALSTATE INTEGER);
+                 INSERT INTO ZASSET VALUES
+                     (1, 'DCIM/100APPLE', 'IMG_0001.HEIC', NULL, 1, 0),
+                     (2, 'DCIM/100APPLE', 'IMG_0002.HEIC', 810000000, 0, 0),
+                     (3, 'DCIM/100APPLE', 'IMG_0003.HEIC', 810000000, NULL, 0),
+                     (4, 'PhotoData/CPLAssets/group1', 'A1.JPG', NULL, 1, 1);",
+            )
+            .unwrap();
+
+        let (known, _) = read_photos(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let hidden = |path: &str| match &known[path] {
+            Known::Taken { hidden, .. } | Known::Kept { hidden, .. } => *hidden,
+            Known::Unshown => panic!("{path} is shown"),
+        };
+        assert!(hidden("/DCIM/100APPLE/IMG_0001.HEIC"));
+        assert!(!hidden("/DCIM/100APPLE/IMG_0002.HEIC"));
+        assert!(!hidden("/DCIM/100APPLE/IMG_0003.HEIC"));
+        assert!(hidden("/PhotoData/CPLAssets/group1/A1.JPG"));
+
+        let file = |path: &str| Media::at(path, "2026-11-02 10:00:00");
+        let mut media = vec![
+            file("/DCIM/100APPLE/IMG_0001.HEIC"),
+            file("/DCIM/100APPLE/IMG_0001.MOV"),
+            file("/DCIM/100APPLE/IMG_0002.HEIC"),
+            file("/DCIM/100APPLE/IMG_0002.MOV"),
+        ];
+        settle(&mut media, &known);
+        assert_eq!(media[0].taken, file("/DCIM/100APPLE/IMG_0001.HEIC").taken);
+        assert!(!crate::state::Takes::EVERYTHING.takes(&media[0]));
+
+        let hidden: Vec<&str> = media
+            .iter()
+            .filter(|file| file.hidden)
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            hidden,
+            [
+                "/DCIM/100APPLE/IMG_0001.HEIC",
+                "/DCIM/100APPLE/IMG_0001.MOV"
+            ]
         );
     }
 
@@ -2869,26 +3535,28 @@ mod tests {
             (
                 "/DCIM/100APPLE/IMG_0001.HEIC".to_string(),
                 Known::Taken {
-                    taken,
+                    hidden: false,
+                    favorite: false,
+                    taken: Some(taken),
                     kind: None,
                     edited: false,
-                    hidden: false,
                 },
             ),
-            ("/DCIM/100APPLE/IMG_0004.HEIC".to_string(), Known::Hidden),
+            ("/DCIM/100APPLE/IMG_0004.HEIC".to_string(), Known::Unshown),
             (
                 "/DCIM/100APPLE/IMG_0005.HEIC".to_string(),
                 Known::Taken {
-                    taken,
+                    hidden: false,
+                    favorite: false,
+                    taken: Some(taken),
                     kind: None,
                     edited: false,
-                    hidden: false,
                 },
             ),
         ]);
 
         settle(&mut media, &known);
-        mark_live_videos(&mut media);
+        mark_live_videos(&mut media, Some(&known));
 
         let dated: Vec<(&str, String)> = media
             .iter()
@@ -2934,14 +3602,16 @@ mod tests {
             .udid;
 
         let started = Instant::now();
-        let known = photos(&udid, 0, &|| true).await.unwrap();
-        let hidden = known.values().filter(|k| **k == Known::Hidden).count();
+        let (known, _) = photos(&udid, 0, &|| true, &mut Pulled::default())
+            .await
+            .unwrap();
+        let unshown = known.values().filter(|k| **k == Known::Unshown).count();
         eprintln!(
-            "Photos.sqlite: {} files, {hidden} hidden, {:.1}s",
+            "Photos.sqlite: {} files, {unshown} not shown (Recently Deleted or burst frames), {:.1}s",
             known.len(),
             started.elapsed().as_secs_f64()
         );
-        assert!(known.len() > hidden);
+        assert!(known.len() > unshown);
         let mut kinds = HashMap::new();
         for known in known.values() {
             if let Known::Taken {
@@ -2964,19 +3634,23 @@ mod tests {
 
         let mut late = None;
         for (path, known) in &known {
-            let Known::Taken { taken, .. } = known else {
+            let Known::Taken {
+                taken: Some(taken), ..
+            } = known
+            else {
                 continue;
             };
             let info = afc.get_file_info(path).await.unwrap();
             if (info.modified - taken.naive_utc()).num_days() > 30 {
                 late = Some(Media {
+                    hidden: false,
+                    favorite: false,
                     name: name_of(path).into(),
                     path: path.clone(),
                     size: info.size as u64,
                     mtime: info.modified,
                     taken: *taken,
                     kind: Kind::Photo,
-                    hidden: false,
                 });
                 break;
             }
@@ -2991,12 +3665,7 @@ mod tests {
         let copied = copy(
             &mut afc,
             &file,
-            &dir,
-            layout,
-            Hidden::Include,
-            &AtomicBool::new(false),
-            &AtomicU64::new(0),
-            &Mutex::new(0),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(copied, Ok(Copied::Fetched)), "{copied:?}");
@@ -3010,32 +3679,24 @@ mod tests {
         let again = copy(
             &mut afc,
             &file,
-            &dir,
-            layout,
-            Hidden::Include,
-            &AtomicBool::new(false),
-            &AtomicU64::new(0),
-            &Mutex::new(0),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(again, Ok(Copied::Already)));
 
         // A folder 0.1.0 filled: the file under the name and date of when it
-        // was written on the phone.
+        // was written on the phone. Its own bytes, because only the same
+        // bytes count as already there.
+        let bytes = fs::read(&target).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let before = dir.join(render(layout, &file.name, here(file.mtime).naive_local()));
         fs::create_dir_all(before.parent().unwrap()).unwrap();
-        fs::write(&before, vec![0; file.size as usize]).unwrap();
+        fs::write(&before, bytes).unwrap();
         stamp(&before, file.mtime.and_utc().fixed_offset()).unwrap();
         let filled = copy(
             &mut afc,
             &file,
-            &dir,
-            layout,
-            Hidden::Include,
-            &AtomicBool::new(false),
-            &AtomicU64::new(0),
-            &Mutex::new(0),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         eprintln!("0.1.0 named it {}", before.display());
@@ -3048,7 +3709,7 @@ mod tests {
             .iter()
             .find_map(|(path, known)| match known {
                 Known::Taken {
-                    taken,
+                    taken: Some(taken),
                     edited: true,
                     ..
                 } => Some((path.clone(), *taken)),
@@ -3057,25 +3718,21 @@ mod tests {
             .expect("an edited photo on this iPhone");
         let info = afc.get_file_info(&path).await.unwrap();
         let original = Media {
+            hidden: false,
+            favorite: false,
             kind: Kind::of(&path),
             name: name_of(&path).into(),
             path,
             size: info.size as u64,
             mtime: info.modified,
             taken,
-            hidden: false,
         };
         let found = edits(&mut afc, &original).await.unwrap();
         let edit = found.first().expect("its render");
         let copied = copy(
             &mut afc,
             edit,
-            &dir,
-            layout,
-            Hidden::Include,
-            &AtomicBool::new(false),
-            &AtomicU64::new(0),
-            &Mutex::new(0),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(copied, Ok(Copied::Fetched)), "{copied:?}");
@@ -3090,13 +3747,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_on_disk_is_the_one_from_the_phone_by_size_and_either_time() {
+    fn a_file_on_disk_is_a_candidate_by_size_and_either_time() {
         let dir = std::env::temp_dir().join(format!("rollport-holds-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("IMG_0001.HEIC");
         fs::write(&path, [0; 42]).unwrap();
 
         let file = Media {
+            hidden: false,
+            favorite: false,
             path: "/DCIM/100APPLE/IMG_0001.HEIC".into(),
             name: "IMG_0001.HEIC".into(),
             size: 42,
@@ -3104,11 +3763,10 @@ mod tests {
             // Before 1970: a date somebody set in Photos.
             taken: chrono::DateTime::parse_from_rfc3339("1965-05-01T08:00:00+01:00").unwrap(),
             kind: Kind::Photo,
-            hidden: false,
         };
         let dated = |at: chrono::DateTime<chrono::FixedOffset>| {
             stamp(&path, at).unwrap();
-            holds(&path, &file)
+            may_hold(&path, &file)
         };
 
         assert!(dated(file.taken));
@@ -3119,9 +3777,114 @@ mod tests {
             assert_eq!(meta.st_birthtime(), file.taken.timestamp());
         }
         assert!(dated(file.mtime.and_utc().fixed_offset()));
-        assert!(!dated(file.taken + chrono::Duration::seconds(1)));
+        assert!(!dated(file.taken + chrono::Duration::seconds(2)));
+
+        // FAT32 keeps 10:00:01 as 10:00:00.
+        let odd = Media {
+            mtime: when("2026-11-02 10:00:01"),
+            ..file.clone()
+        };
+        stamp(&path, file.mtime.and_utc().fixed_offset()).unwrap();
+        assert!(may_hold(&path, &odd));
+        // Windows keeps it as 10:00:02.
+        stamp(
+            &path,
+            (file.mtime + chrono::Duration::seconds(2))
+                .and_utc()
+                .fixed_offset(),
+        )
+        .unwrap();
+        assert!(may_hold(&path, &odd));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tallied(name: &str, kind: Kind) -> Media {
+        Media {
+            kind,
+            ..Media::at(&format!("/DCIM/100APPLE/{name}"), "2026-11-02 10:00:00")
+        }
+    }
+
+    /// Each outcome counts once: what lands is recorded, a full disk and a
+    /// stop are not failures, and a broken folder ends the run.
+    #[test]
+    fn each_outcome_of_a_copy_counts_as_it_should() {
+        let files = [
+            tallied("IMG_0001.HEIC", Kind::LivePhoto),
+            tallied("IMG_0001.MOV", Kind::LiveVideo),
+            tallied("IMG_0002.HEIC", Kind::Photo),
+            tallied("IMG_0003.HEIC", Kind::Photo),
+            tallied("IMG_0004.HEIC", Kind::Photo),
+            tallied("IMG_0005.HEIC", Kind::Photo),
+        ];
+        let mut tally = Tally::new(&files, false);
+        assert_eq!(tally.items, 5);
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let record = |file: &Media| {
+            recorded.borrow_mut().push(file.name.clone());
+            Ok(())
+        };
+
+        assert!(!tally.land(&files[0], Ok(Copied::Fetched), false, record));
+        assert_eq!(
+            tally.latest.as_ref().map(|print| print.path.as_str()),
+            Some("/DCIM/100APPLE/IMG_0001.HEIC")
+        );
+        // A clip lands, but its still stands for it on the prints.
+        assert!(!tally.land(
+            &files[1],
+            Ok(Copied::Undated("refused".into())),
+            false,
+            record
+        ));
+        assert_eq!(
+            tally.latest.as_ref().map(|print| print.path.as_str()),
+            Some("/DCIM/100APPLE/IMG_0001.HEIC")
+        );
+        assert_eq!(tally.progress(0, None).done, 1);
+
+        assert!(!tally.land(&files[2], Ok(Copied::Already), false, record));
+        assert!(!tally.land(&files[3], Err(Failed::Full), false, record));
+        assert!(tally.full);
+        assert!(!tally.land(
+            &files[4],
+            Err(Failed::File("timed out".into())),
+            false,
+            record
+        ));
+        assert!(!tally.land(&files[5], Err(Failed::Stopped), true, record));
+        assert!(tally.files_left.is_empty());
+        assert_eq!(
+            *recorded.borrow(),
+            ["IMG_0001.HEIC", "IMG_0001.MOV", "IMG_0002.HEIC"]
+        );
+
+        let report = tally.report("a", 1, true);
+        assert_eq!(report.imported, 1);
+        assert!(matches!(report.end, End::Full));
+        let trouble = report.trouble.expect("the file that timed out");
+        assert_eq!(
+            trouble.0,
+            vec![("IMG_0004.HEIC".into(), "timed out".into())]
+        );
+
+        // A folder that will not take a file, or its record, ends the run.
+        let mut broken = Tally::new(&files, false);
+        assert!(broken.land(
+            &files[0],
+            Err(Failed::Folder("read-only".into())),
+            false,
+            |_| Ok(())
+        ));
+        assert_eq!(broken.fatal.as_deref(), Some("read-only"));
+        let mut unrecorded = Tally::new(&files, false);
+        assert!(
+            unrecorded.land(&files[0], Ok(Copied::Fetched), false, |_| Err(
+                "disk I/O error".into()
+            ))
+        );
+        assert_eq!(unrecorded.fatal.as_deref(), Some("disk I/O error"));
     }
 
     #[test]
@@ -3176,38 +3939,44 @@ mod tests {
     }
 
     /// A killed run's leftovers go. A copy another window is still writing
-    /// stays, and so does a download of somebody else's.
+    /// stays, and so does a photo whose layout gives it a name like ours.
     #[test]
     fn the_sweep_takes_only_our_abandoned_scratch_files() {
         let dir = std::env::temp_dir().join(format!("rollport-sweep-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let make = |name: &str, age: Duration| {
-            let file = fs::File::create(dir.join(name)).unwrap();
+        let make = |age: Duration| {
+            let (path, file) = new_scratch(&dir).unwrap();
             file.set_modified(SystemTime::now() - age).unwrap();
+            path
         };
+        let dead = make(Duration::from_secs(3600));
+        let live = make(Duration::from_secs(5));
+        assert_ne!(dead, live);
 
-        let dead = scratch_name("/DCIM/100APPLE/IMG_0001.HEIC");
-        let live = scratch_name("/DCIM/100APPLE/IMG_0002.HEIC");
-        let edit = scratch_name(
-            "/PhotoData/Mutations/DCIM/100APPLE/IMG_0001/Adjustments/FullSizeRender.jpg",
-        );
-        make(&dead, Duration::from_secs(3600));
-        make(&edit, Duration::from_secs(3600));
-        make(&live, Duration::from_secs(5));
-        let from_0_1_0 = ".DCIM_100APPLE_IMG_0003.HEIC.4242.part";
-        make(from_0_1_0, Duration::from_secs(3600));
-        make(".film.mp4.part", Duration::from_secs(3600));
+        let layout = ".rollport-copy-{name}.tmp";
+        assert!(crate::state::check_layout(layout).is_ok());
+        let photo = dir.join(render(layout, "IMG_0001.HEIC", when("2026-01-01 10:00:00")));
+        fs::write(&photo, b"photo").unwrap();
+        stamp(&photo, here(when("2026-01-01 10:00:00"))).unwrap();
 
         sweep(&dir);
 
-        assert!(!dir.join(&dead).exists());
-        assert!(!dir.join(&edit).exists());
-        assert!(!dir.join(from_0_1_0).exists());
-        assert!(dir.join(&live).exists());
-        assert!(dir.join(".film.mp4.part").exists());
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(photo.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_same_size_edit_is_already_copied_only_when_its_bytes_match() {
+        let mut buffer = [0; 3];
+        assert!(!next_is(&mut b"old".as_slice(), &mut buffer, b"new").await);
+        let mut matching = b"new".as_slice();
+        assert!(next_is(&mut matching, &mut buffer, b"new").await);
+        assert!(next_is(&mut matching, &mut buffer, b"").await);
+        assert!(!next_is(&mut b"more".as_slice(), &mut buffer, b"").await);
     }
 }
