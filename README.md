@@ -43,7 +43,10 @@
   Rollport to import just those photos and videos. Rollport 0.4.0 and earlier
   don’t have this option.
 - Photos in the Hidden album stay on the iPhone unless you choose to import
-  them.
+  them: with the rest, into a `Hidden` folder, or into a `Hidden` folder in
+  each month. Hidden photos imported earlier can be moved there.
+- `rollport import` imports [from the command line](#command-line), for a
+  script or a scheduled task.
 - A photo you edited on the iPhone comes with its edit, saved beside the
   original.
 - You can stop an import at any time and continue it later. Unplugging the
@@ -102,6 +105,25 @@ has every step for each system.
 Rollport imports what is on the iPhone. With Optimize iPhone Storage on, many
 originals are only in iCloud;
 [download them to the iPhone first](https://artificiadrian.github.io/rollport/help/troubleshooting#icloud).
+
+## Command line
+
+```sh
+rollport import                      # what is new, into the iPhone's folder
+rollport import --to /mnt/photos     # into this folder, for this run
+rollport import --wait 300           # wait up to 5 minutes for the iPhone
+rollport --help
+```
+
+**Copy the import command**, in the menu at the end of the window's bottom row,
+copies it with the path it has on your computer. It waits for an iPhone that is plugged in, unlocked and trusted,
+imports what is new with the folder's own settings, and ends with 0 when
+everything was imported, 1 when something was not, and 2 when it could not
+start. It opens no window and changes nothing the window remembers.
+
+On Windows a terminal does not wait for it (`start /wait` does). On Linux it
+needs a desktop session, as the window does: in a scheduled task, set `DISPLAY`
+or use `xvfb-run`.
 
 ## Environment variables
 

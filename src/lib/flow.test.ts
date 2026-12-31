@@ -4,6 +4,11 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 import {
+    earlierSaid,
+    hiddenPlace,
+    lostSaid,
+    sortAsk,
+    sortedSaid,
     EVERYTHING,
     QUIET,
     named,
@@ -1071,5 +1076,101 @@ describe("what Rust really sends", () => {
             "done",
         ])
             assert.ok(shown.has(name as Screen["screen"]), name)
+    })
+})
+
+describe("hidden photos kept apart", () => {
+    test("each answer says where a hidden photo goes, as Rust places it", () => {
+        const month = "2026/09/IMG_0001.HEIC"
+        assert.equal(hiddenPlace("with", month), month)
+        assert.equal(hiddenPlace("folder", month), `Hidden/${month}`)
+        assert.equal(
+            hiddenPlace("inside", month),
+            "2026/09/Hidden/IMG_0001.HEIC",
+        )
+        assert.equal(hiddenPlace("inside", "IMG_1.HEIC"), "Hidden/IMG_1.HEIC")
+    })
+
+    test("nothing is offered while nobody knows which photos are hidden", () => {
+        const now = (hiddenPlace: "with" | "folder") => {
+            const sample = SENT.find(
+                (flow) =>
+                    flow.roll?.roll === "done" &&
+                    flow.roll.undated &&
+                    flow.folder.folder === "known" &&
+                    (flow.folder.takes as Takes).includes("hidden"),
+            ) as Flow
+            assert.ok(sample.folder.folder === "known")
+            return screen({
+                ...sample,
+                folder: { ...sample.folder, hiddenPlace },
+            })
+        }
+        assert.equal(now("with").screen, "ready")
+        const asked = now("folder")
+        assert.ok(asked.screen === "prompt")
+        assert.equal(asked.said.title, "Cannot tell which photos are hidden")
+        assert.match(asked.said.detail, /With the rest/)
+        assert.equal(asked.said.again, true)
+    })
+
+    test("hidden photos imported earlier are counted as photos, and asked about with their files", () => {
+        const none = { files: 0, items: 0, lost: 0 }
+        assert.equal(earlierSaid(none), "")
+        assert.equal(lostSaid(none), "")
+
+        const one = { files: 1, items: 1, lost: 1 }
+        assert.equal(
+            earlierSaid(one),
+            "1 hidden photo or video imported earlier is not where they go now.",
+        )
+        // One file for one photo needs no second number.
+        assert.equal(sortAsk(one), "Move 1 photo or video?")
+        assert.match(lostSaid(one), /^1 hidden file .* is left as it is\.$/)
+
+        // A Live Photo is two files, and an edit one of its own.
+        const many = { files: 1500, items: 1200, lost: 3 }
+        assert.equal(
+            earlierSaid(many),
+            `${(1200).toLocaleString()} hidden photos and videos imported earlier are not where they go now.`,
+        )
+        assert.equal(
+            sortAsk(many),
+            `Move ${(1200).toLocaleString()} photos and videos (${(1500).toLocaleString()} files)?`,
+        )
+        assert.match(
+            lostSaid(many),
+            /^3 hidden files .* are left as they are\.$/,
+        )
+    })
+
+    test("a move says what it moved, and what stayed where it was", () => {
+        const moved = { files: 15, items: 12, failed: 0, name: "", reason: "" }
+        assert.equal(sortedSaid(moved), "Moved 12 photos and videos.")
+        assert.equal(
+            sortedSaid({ ...moved, files: 1, items: 1 }),
+            "Moved 1 photo or video.",
+        )
+
+        assert.equal(
+            sortedSaid({
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            }),
+            "Moved 11 photos and videos. IMG_4302.HEIC could not be moved and is where it was: cannot move the file: Permission denied (os error 13).",
+        )
+        assert.equal(
+            sortedSaid({
+                files: 0,
+                items: 0,
+                failed: 3,
+                name: "IMG_4302.HEIC",
+                reason: "its Hidden folder is on another disk, and files are only moved within one",
+            }),
+            "Nothing was moved. 3 files could not be moved and are where they were: its Hidden folder is on another disk, and files are only moved within one.",
+        )
     })
 })

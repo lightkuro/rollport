@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { Snippet } from "svelte"
     import { DropdownMenu } from "bits-ui"
+    import Check from "@lucide/svelte/icons/check"
     import CircleHelp from "@lucide/svelte/icons/circle-help"
     import Download from "@lucide/svelte/icons/download"
     import LoaderCircle from "@lucide/svelte/icons/loader-circle"
@@ -8,6 +9,7 @@
     import RotateCw from "@lucide/svelte/icons/rotate-cw"
     import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right"
     import Settings from "@lucide/svelte/icons/settings"
+    import SquareTerminal from "@lucide/svelte/icons/square-terminal"
     import TriangleAlert from "@lucide/svelte/icons/triangle-alert"
     import X from "@lucide/svelte/icons/x"
     import { offer, tell, type Newer, type Updates } from "../flow"
@@ -24,6 +26,20 @@
     // Set by Rust in the script it injects, so the menu needs no answer.
     const version =
         (window as { __ROLLPORT_VERSION__?: string }).__ROLLPORT_VERSION__ ?? ""
+
+    // The command that imports without the window, with this program's path.
+    const command =
+        (window as { __ROLLPORT_COMMAND__?: string }).__ROLLPORT_COMMAND__ ?? ""
+    let copied = $state(false)
+    async function copyCommand() {
+        try {
+            await navigator.clipboard.writeText(command)
+            copied = true
+            setTimeout(() => (copied = false), 2000)
+        } catch (e) {
+            console.error("copy the command", e)
+        }
+    }
 
     const newer = $derived(props.updates.newer)
     const shown = $derived(newer && offer(newer))
@@ -137,6 +153,35 @@
                         class="shrink-0 text-faint"
                     />
                 </DropdownMenu.Item>
+                {#if command}
+                    <DropdownMenu.Item
+                        class={item}
+                        onSelect={copyCommand}
+                        closeOnSelect={false}
+                        title={command}
+                    >
+                        <SquareTerminal
+                            size={16}
+                            aria-hidden="true"
+                            class="shrink-0 text-muted"
+                        />
+                        <span class="min-w-0 grow">
+                            <span class="block" aria-live="polite">
+                                {copied ? "Copied" : "Copy the import command"}
+                            </span>
+                            <span class="block text-xs text-muted">
+                                Imports from a terminal or a scheduled task
+                            </span>
+                        </span>
+                        {#if copied}
+                            <Check
+                                size={14}
+                                aria-hidden="true"
+                                class="shrink-0"
+                            />
+                        {/if}
+                    </DropdownMenu.Item>
+                {/if}
                 {#if newer && shown}
                     {@const Icon = ICONS[newer.stage]}
                     <DropdownMenu.Separator class="-mx-1 my-1 h-px bg-line" />

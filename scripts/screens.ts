@@ -15,10 +15,13 @@ import {
     type Batch,
     type Print,
     type Device,
+    type Earlier,
     type Flow,
+    type Place,
     type Report,
     type Roll,
     type Run,
+    type Sorted,
 } from "../src/lib/flow.ts"
 import {
     folder,
@@ -146,6 +149,11 @@ type State = {
     act?: (page: Page) => Promise<unknown>
     /// What set_layout answers, when it refuses.
     refuse?: string
+    /// Hidden photos the folder imported before it kept them apart, as
+    /// hidden_earlier answers; nothing to go by when left out.
+    earlier?: Earlier
+    /// What sort_hidden answers: what it moved, or why it would not start.
+    sorted?: Sorted | string
     /// The browser's user agent, for a screen another system words its own way.
     agent?: string
 }
@@ -169,6 +177,20 @@ const menu = (page: Page, name: string) =>
 // The cog at the end of the footer, whose name says when an update is out.
 const settings = (page: Page) =>
     page.getByRole("button", { name: /^Help and settings/ }).click()
+
+/// The question about hidden photos imported earlier, open; then answered.
+async function askToMove(page: Page) {
+    await options(page)
+    await page.getByRole("button", { name: "Move…" }).click()
+}
+async function move(page: Page) {
+    await askToMove(page)
+    await page.getByRole("button", { name: "Move", exact: true }).click()
+    await page.getByText(/^(Moved|Nothing was moved)/).waitFor()
+}
+/// A folder that takes the Hidden album, and puts it here.
+const taking = (hiddenPlace: Place, layout = "{taken:%Y}/{taken:%m}/{name}") =>
+    imported({ takes: [...EVERYTHING, "hidden"], hiddenPlace, layout })
 
 async function choose(page: Page, name: string, item: string) {
     await menu(page, name)
@@ -904,6 +926,83 @@ const STATES: State[] = [
         },
     ),
     state(
+        "options-hidden",
+        "The Hidden album goes with the rest",
+        { folder: taking("with") },
+        { act: options },
+    ),
+    ...(["{taken:%Y}/{taken:%m}/{name}", "{name}"] as const).map((layout) =>
+        state(
+            layout === "{name}"
+                ? "options-menu-hidden-flat"
+                : "options-menu-hidden",
+            "Where the Hidden album goes",
+            { folder: taking("inside", layout) },
+            {
+                act: async (page) => {
+                    await options(page)
+                    await menu(page, "Hidden album")
+                },
+            },
+        ),
+    ),
+    state(
+        "options-hidden-earlier",
+        "Hidden photos imported before, some no longer under their names",
+        { folder: taking("folder") },
+        { act: options, earlier: { files: 15, items: 12, lost: 3 } },
+    ),
+    state(
+        "options-hidden-asked",
+        "The question before anything moves",
+        { folder: taking("inside") },
+        { act: askToMove, earlier: { files: 15, items: 12, lost: 0 } },
+    ),
+    state(
+        "options-hidden-moved",
+        "They were moved",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: { files: 15, items: 12, failed: 0, name: "", reason: "" },
+        },
+    ),
+    state(
+        "options-hidden-left",
+        "One would not move, and is where it was",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: {
+                files: 14,
+                items: 11,
+                failed: 1,
+                name: "IMG_4302.HEIC",
+                reason: "cannot move the file: Permission denied (os error 13)",
+            },
+        },
+    ),
+    state(
+        "options-hidden-refused",
+        "Another window imports into the folder",
+        { folder: taking("folder") },
+        {
+            act: move,
+            earlier: { files: 15, items: 12, lost: 0 },
+            sorted: "Another import is running. Try again when it finishes.",
+        },
+    ),
+    state(
+        "hidden-apart-unread",
+        "Photos could not be read, in a folder that keeps hidden photos apart",
+        {
+            folder: taking("folder"),
+            roll: { ...done(4210, 312), undated: true },
+        },
+    ),
+    state(
         "options-menu-dates",
         "The date ranges, each with how many it would bring",
         {},
@@ -1058,11 +1157,17 @@ function fake({
     flow,
     refuse,
     version,
+    earlier,
+    sorted,
 }: {
     flow: Flow
     refuse: string | null
     version: string
+    earlier: Earlier | null
+    sorted: Sorted | string | null
 }) {
+    /// What is left to move: nothing, once a move has gone through.
+    let left = earlier
     const callbacks = new Map<number, (message: unknown) => void>()
     const listeners = new Map<string, number[]>()
     let next = 1
@@ -1074,6 +1179,8 @@ function fake({
         )
 
     w.__ROLLPORT_VERSION__ = version
+    w.__ROLLPORT_COMMAND__ =
+        "/Applications/Rollport.app/Contents/MacOS/rollport import"
     w.__TAURI_INTERNALS__ = {
         metadata: {
             currentWindow: { label: "main" },
@@ -1117,6 +1224,17 @@ function fake({
             }
             if (command === "flow") return flow
             if (command === "set_layout" && refuse) throw refuse
+            if (command === "hidden_earlier") return left
+            if (command === "sort_hidden") {
+                if (typeof sorted === "string") throw sorted
+                // What moved is no longer there to move; what did not, is.
+                if (sorted)
+                    left =
+                        sorted.failed > 0
+                            ? { files: sorted.failed, items: 1, lost: 0 }
+                            : null
+                return sorted
+            }
             return null
         },
     }
@@ -1181,6 +1299,8 @@ for (const s of states) {
         await context.addInitScript(fake, {
             flow: s.flow,
             refuse: s.refuse ?? null,
+            earlier: s.earlier ?? null,
+            sorted: s.sorted ?? null,
             version: app.version,
         })
         await context.route("http://photos.local/**", (route) => {

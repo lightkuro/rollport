@@ -48,6 +48,7 @@ export const folder = (
             LAYOUTS.find((option) => option.layout === layout)?.example ??
             "IMG_0001.HEIC",
         takes: EVERYTHING,
+        hiddenPlace: "with",
         ...changes,
     }
 }

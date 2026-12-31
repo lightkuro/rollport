@@ -3,8 +3,8 @@ use std::{collections::HashSet, path::Path};
 use crate::{
     Context,
     state::{
-        FolderFacts, Key, Media, Setting, Settings, Takes, check_layout, default_layout, shown,
-        stored,
+        FolderFacts, Key, Media, Place, Setting, Settings, Takes, check_layout, default_layout,
+        shown, stored,
     },
 };
 
@@ -328,16 +328,54 @@ impl Library {
     /// What the folder takes and how it names files, as written down. One
     /// never written is the built-in default, and a folder from before
     /// `kinds` keeps the answer 0.1.0 wrote under `takes`.
+    ///
+    /// A version of this fork before 0.5.0 wrote one answer under `hidden`
+    /// for both whether hidden photos are taken and where they go. It holds
+    /// until a choice is saved here (`settle_hidden`).
     pub fn settings(&self) -> Result<Settings, String> {
+        let place = self.setting("hiddenPlace")?;
+        let before = match place {
+            Some(_) => None,
+            None => self.setting("hidden")?,
+        };
+        let before = before.as_deref();
+
         Ok(Settings {
             layout: self
                 .setting("layout")?
                 .map_or_else(default_layout, |layout| shown(&layout)),
             takes: match self.setting("kinds")? {
-                Some(kinds) => Takes::read(&kinds),
+                Some(kinds) => {
+                    let takes = Takes::read(&kinds);
+                    takes.with_hidden(
+                        takes.hidden() || matches!(before, Some("include" | "folder" | "inside")),
+                    )
+                }
                 None => Takes::read_0_1_0(&self.setting("takes")?.unwrap_or_default()),
             },
+            // One a newer version wrote in a word this one does not know is
+            // one the folder has not said, as far as this version can keep it.
+            hidden_place: place
+                .as_deref()
+                .or(before)
+                .and_then(Place::named)
+                .unwrap_or_default(),
         })
+    }
+
+    /// Write the one answer under `hidden` as the two it is now, before a
+    /// choice is saved over either.
+    fn settle_hidden(&self) -> Result<(), String> {
+        if self.setting("hidden")?.is_none() {
+            return Ok(());
+        }
+        let settings = self.settings()?;
+        self.set("kinds", &settings.takes.stored())?;
+        self.set("hiddenPlace", settings.hidden_place.name())?;
+        self.0
+            .execute("DELETE FROM settings WHERE key = 'hidden'", [])
+            .map(|_| ())
+            .doing("cannot write to rollport-library.db")
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
@@ -353,10 +391,16 @@ impl Library {
     /// Write the settings a new folder was given in memory, where the library
     /// has none yet. One already there may be from another window, and stays.
     pub fn seed_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.settle_hidden()?;
         self.0
             .execute(
-                "INSERT OR IGNORE INTO settings VALUES ('kinds', ?1), ('layout', ?2)",
-                rusqlite::params![settings.takes.stored(), stored(&settings.layout)],
+                "INSERT OR IGNORE INTO settings
+                 VALUES ('kinds', ?1), ('layout', ?2), ('hiddenPlace', ?3)",
+                rusqlite::params![
+                    settings.takes.stored(),
+                    stored(&settings.layout),
+                    settings.hidden_place.name()
+                ],
             )
             .map(|_| ())
             .doing("cannot write to rollport-library.db")
@@ -365,6 +409,7 @@ impl Library {
     /// Write one setting down. The layout only while no file has been named
     /// with it: the count is asked here, not of keys that may be old.
     pub fn write_setting(&self, setting: &Setting) -> Result<(), String> {
+        self.settle_hidden()?;
         match setting {
             Setting::Layout(layout) => {
                 if self.imported()? != 0 {
@@ -373,6 +418,7 @@ impl Library {
                 self.set("layout", &stored(layout))
             }
             Setting::Takes(takes) => self.set("kinds", &takes.stored()),
+            Setting::HiddenPlace(place) => self.set("hiddenPlace", place.name()),
         }
     }
 }
@@ -562,6 +608,7 @@ mod tests {
         let first = Settings {
             layout: "{taken:%Y}/{name}".into(),
             takes: Takes::read_0_1_0("photos"),
+            hidden_place: Place::Folder,
         };
 
         library.seed_settings(&first).unwrap();
@@ -642,5 +689,50 @@ mod tests {
                 "/DCIM/100APPLE/IMG_0003.HEIC"
             ]
         );
+    }
+
+    /// Where hidden photos go is kept in the folder. The one answer an
+    /// earlier version of this fork wrote is still understood, until a choice
+    /// is saved over it: then it is the two answers it is now.
+    #[test]
+    fn a_folder_keeps_where_hidden_photos_go() {
+        let dir = folder("place");
+        let library = Library::create(&dir).unwrap();
+        library.seed_settings(&Settings::default()).unwrap();
+        let said = |library: &Library| {
+            let settings = library.settings().unwrap();
+            (settings.takes.hidden(), settings.hidden_place)
+        };
+        assert_eq!(said(&library), (false, Place::With));
+        library
+            .write_setting(&Setting::HiddenPlace(Place::Inside))
+            .unwrap();
+        assert_eq!(said(&library), (false, Place::Inside));
+
+        for (before, now) in [
+            ("include", (true, Place::With)),
+            ("skip", (false, Place::With)),
+            ("folder", (true, Place::Folder)),
+            ("inside", (true, Place::Inside)),
+        ] {
+            let library = Library::create(&dir).unwrap();
+            library
+                .0
+                .execute_batch("DELETE FROM settings WHERE key = 'hiddenPlace'")
+                .unwrap();
+            library.set("kinds", "photos,videos").unwrap();
+            library.set("hidden", before).unwrap();
+            assert_eq!(said(&library), now, "{before}");
+
+            // Written as it is now by the next import, and by a choice.
+            library.seed_settings(&Settings::default()).unwrap();
+            assert_eq!(said(&library), now, "{before}");
+            assert_eq!(library.setting("hidden").unwrap(), None);
+            let none = library.settings().unwrap().takes.with_hidden(false);
+            library.write_setting(&Setting::Takes(none)).unwrap();
+            assert_eq!(said(&library), (false, now.1), "{before}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

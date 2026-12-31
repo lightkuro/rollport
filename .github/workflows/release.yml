@@ -103,7 +103,7 @@ jobs:
           releaseBody: |
             Download the file for your system below. Windows code signing and macOS notarization are still pending. See the README for how to open the app.
 
-            Compare the download's SHA-256 checksum with its entry in `SHA256SUMS.txt`. To verify where the file was built, run `gh attestation verify FILE --repo artificiadrian/rollport` with the GitHub CLI and replace `FILE` with the name of the download.
+            Compare the download's SHA-256 checksum with its entry in `SHA256SUMS.txt`. To verify where the file was built, run `gh attestation verify FILE --repo lightkuro/rollport` with the GitHub CLI and replace `FILE` with the name of the download.
           releaseDraft: true
           args: ${{ matrix.args }}
           releaseAssetNamePattern: ${{ matrix.names }}

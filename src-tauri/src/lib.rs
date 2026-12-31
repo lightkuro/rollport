@@ -1,12 +1,17 @@
+mod cli;
 mod library;
 mod phone;
+mod sort;
 mod state;
 
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tauri::{
@@ -17,8 +22,8 @@ use tauri::{
 use library::{Library, read_folder};
 use phone::{copy_all, walk, watch};
 use state::{
-    End, Flow, Folder, FolderFacts, FolderReading, Import, Need, Next, Range, Reading, Report, Run,
-    Setting, State, Takes,
+    End, Flow, Folder, FolderFacts, FolderReading, Import, Need, Next, Place, Range, Reading,
+    Report, Run, Setting, State, Takes,
 };
 
 trait Context<T> {
@@ -47,6 +52,16 @@ struct Remembered {
     no_update_check: bool,
 }
 
+/// This run is an import from the command line (cli.rs), with no window.
+/// It remembers nothing: a folder given for one run is not the folder the
+/// window opens next. It shows nothing, so no thumbnail is fetched, and it
+/// does not look for updates.
+static COMMAND_LINE: AtomicBool = AtomicBool::new(false);
+
+fn from_command_line() -> bool {
+    COMMAND_LINE.load(Ordering::Relaxed)
+}
+
 impl Remembered {
     fn file(app: &AppHandle) -> Option<PathBuf> {
         Some(app.path().app_config_dir().ok()?.join("settings.json"))
@@ -68,6 +83,10 @@ impl Remembered {
     /// Change what is remembered. One change at a time, each read fresh: a
     /// zoom and a folder chosen at the same moment both stay.
     fn change(app: &AppHandle, change: impl FnOnce(&mut Remembered)) {
+        if from_command_line() {
+            return;
+        }
+
         static CHANGING: Mutex<()> = Mutex::new(());
         let _one = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -290,22 +309,28 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[tauri::command]
 async fn start_import(app: AppHandle) {
+    import(&app).await;
+}
+
+/// Import what is new, as the button asks, and answer what the run did once
+/// it is over: the report as it landed. None when nothing ran: there was
+/// nothing to start, or the phone would not open its files.
+async fn import(app: &AppHandle) -> Option<Report> {
+    let app = app.clone();
+
     // An import takes the settings a save in flight is about to change.
     let saving = SAVING.lock().await;
     let import = with(&app, |state| state.start_import());
     drop(saving);
 
-    let Some(Import {
+    let Import {
         udid,
         path,
         settings,
         media,
         cancel,
         about,
-    }) = import
-    else {
-        return;
-    };
+    } = import?;
 
     // The phone imports into this folder from now on.
     remember(&app);
@@ -331,7 +356,8 @@ async fn start_import(app: AppHandle) {
         Err(need @ (Need::Unlock | Need::Trust | Need::Replug)) => {
             note(&app, &format!("import refused: {need}"));
             let next = with(&app, State::refused);
-            return follow(&app, next);
+            follow(&app, next);
+            return None;
         }
         Err(Need::Failed { reason }) => Report::ended(&udid, End::Failed { reason }),
     };
@@ -340,12 +366,20 @@ async fn start_import(app: AppHandle) {
     // one that knows how much room is left. Landed with the report, so the
     // report never shows beside the old count.
     let read = facts(&app, &path).await;
-    let next = with(&app, |state| state.copied(report, &about, &path, read));
-    if let Some(Run::Finished(report)) = peek(&app, |state| state.run.clone()) {
+    let (next, landed) = with(&app, |state| {
+        let next = state.copied(report, &about, &path, read);
+        let landed = match &state.run {
+            Some(Run::Finished(report)) => Some(report.clone()),
+            _ => None,
+        };
+        (next, landed)
+    });
+    if let Some(report) = &landed {
         note(&app, &format!("import finished\n{}", report.details));
     }
 
-    follow(&app, next)
+    follow(&app, next);
+    landed
 }
 
 /// One line in the log, for whoever looks into a problem later: the window
@@ -456,7 +490,10 @@ fn serve_thumbnail(
         Some((udid, rest)) => (udid, format!("/{rest}")),
         None => ("", picture.clone()),
     };
-    let udid = peek(app, |state| state.shows(udid, &path)).then(|| udid.to_string());
+    // Nobody looks at a window that is never shown, and each print is a
+    // connection to the phone the copy could use.
+    let shown = !from_command_line() && peek(app, |state| state.shows(udid, &path));
+    let udid = shown.then(|| udid.to_string());
 
     spawn(async move {
         let jpeg = match udid {
@@ -550,8 +587,10 @@ async fn reveal_destination(app: AppHandle) {
 /// Where the help pages are on the site.
 const HELP: &str = "https://artificiadrian.github.io/rollport/help";
 
-/// The site's download page, for a copy that does not update itself.
-const DOWNLOAD: &str = "https://artificiadrian.github.io/rollport/download";
+/// Where this fork's builds are, for a copy that does not update itself. The
+/// updater asks the same repository (tauri.conf.json): upstream's builds have
+/// no Hidden folder and no command line, and would replace this one.
+const DOWNLOAD: &str = "https://github.com/lightkuro/rollport/releases/latest";
 
 #[derive(serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -614,6 +653,57 @@ async fn set_takes(takes: Takes, app: AppHandle) -> Result<(), String> {
     save_setting(&app, Setting::Takes(takes)).await
 }
 
+/// Where this folder puts the photos of the Hidden album, from now on.
+#[tauri::command]
+async fn set_hidden_place(place: Place, app: AppHandle) -> Result<(), String> {
+    save_setting(&app, Setting::HiddenPlace(place)).await
+}
+
+/// The hidden photos this folder imported before it kept them apart. None
+/// when there is nothing to go by (`State::sortable`), or the folder would
+/// not say.
+#[tauri::command]
+async fn hidden_earlier(app: AppHandle) -> Option<sort::Earlier> {
+    let sorting = peek(&app, State::sortable)?;
+
+    let counted = tokio::time::timeout(
+        FOLDER_ANSWERS,
+        guarded(spawn_blocking(move || sort::count(&sorting))),
+    )
+    .await
+    .unwrap_or_else(|_| Err("the folder stopped responding".into()));
+
+    counted
+        .inspect_err(|reason| note(&app, &format!("cannot look for hidden photos: {reason}")))
+        .ok()
+}
+
+/// Move them to where the folder keeps hidden photos. Only ever when the
+/// button is pressed and its question answered. Not timed out: a move that
+/// has begun is let finish.
+#[tauri::command]
+async fn sort_hidden(app: AppHandle) -> Result<sort::Sorted, String> {
+    // An import, a save and a read of the folder wait until it is over.
+    let _saving = SAVING.lock().await;
+    let sorting = peek(&app, State::sortable).ok_or("There is nothing to move right now.")?;
+    let path = sorting.path.clone();
+
+    let (sorted, failed) = guarded(spawn_blocking(move || sort::run(&sorting)))
+        .await
+        .inspect_err(|reason| note(&app, &format!("cannot move hidden photos: {reason}")))?;
+
+    let mut line = format!(
+        "moved {} files of hidden photos to the Hidden folder in {}",
+        sorted.files,
+        path.display()
+    );
+    for (name, reason) in &failed {
+        line.push_str(&format!("\n  left {name}: {reason}"));
+    }
+    note(&app, &line);
+    Ok(sorted)
+}
+
 /// Say what this folder names files, or hear why it cannot.
 #[tauri::command]
 async fn set_layout(layout: String, app: AppHandle) -> Result<(), String> {
@@ -674,7 +764,7 @@ fn write_setting(path: &Path, setting: &Setting) -> Result<(), String> {
                 );
             }
         },
-        Setting::Takes(_) => None,
+        Setting::Takes(_) | Setting::HiddenPlace(_) => None,
     };
 
     library.write_setting(setting)
@@ -847,7 +937,7 @@ struct Found(Mutex<Option<tauri_plugin_updater::Update>>);
 async fn check_update(app: AppHandle) {
     use tauri_plugin_updater::UpdaterExt;
 
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || from_command_line() {
         return;
     }
 
@@ -1021,7 +1111,59 @@ fn set_update_check(app: AppHandle, check: bool) {
     }
 }
 
+/// The command that imports without the window, as a terminal here takes it.
+/// An AppImage runs from a mount that is gone once it quits; APPIMAGE names
+/// the file itself.
+fn command_line() -> String {
+    let program = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .map_or_else(
+            || "rollport".into(),
+            |program| program.display().to_string(),
+        );
+    format!("{} import", quoted(&program))
+}
+
+/// A path as one word of a command line: in double quotes on Windows, where
+/// a path cannot hold one; in single quotes elsewhere, where one inside is
+/// closed, escaped and opened again. Plain paths are left as they are.
+fn quoted(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/\\:._-".contains(c));
+
+    if plain {
+        path.to_string()
+    } else if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 pub fn run() {
+    // What the command line asks for. Anything but an import or a word of
+    // help is the window, as ever.
+    let import = match cli::asked(std::env::args_os().skip(1)) {
+        cli::Asked::Window => None,
+        cli::Asked::Say { text, code } => {
+            cli::console();
+            cli::say(text.trim_end());
+            std::process::exit(code)
+        }
+        cli::Asked::Import(options) => {
+            cli::console();
+            if let Err(why) = cli::startable() {
+                cli::say(&why);
+                std::process::exit(cli::NOT_STARTED)
+            }
+            COMMAND_LINE.store(true, Ordering::Relaxed);
+            Some(options)
+        }
+    };
+
     // NVIDIA's explicit sync on Wayland crashes WebKitGTK with Error 71; off,
     // the GPU still draws. Safe: no other thread has started yet.
     #[cfg(target_os = "linux")]
@@ -1045,8 +1187,9 @@ pub fn run() {
 
     tauri::Builder::default()
         .append_invoke_initialization_script(format!(
-            "window.__ROLLPORT_NO_TRANSITIONS__ = {no_transitions}; window.__ROLLPORT_VERSION__ = {:?};",
-            env!("CARGO_PKG_VERSION")
+            "window.__ROLLPORT_NO_TRANSITIONS__ = {no_transitions}; window.__ROLLPORT_VERSION__ = {:?}; window.__ROLLPORT_COMMAND__ = {};",
+            env!("CARGO_PKG_VERSION"),
+            serde_json::Value::from(command_line())
         ))
         .manage(Found(Mutex::new(None)))
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1057,7 +1200,7 @@ pub fn run() {
             dropped(window.app_handle(), event);
             closing(window, event)
         })
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
 
             // A panic outside a guarded task would leave no trace on Windows.
@@ -1092,12 +1235,20 @@ pub fn run() {
             let folder = remembered.destination.map(|path| state.start_folder_reading(path));
             handle.manage(Current(Mutex::new(Held { state, sent: None })));
 
+            // An import from the command line is no app in the Dock, and has
+            // no menus to hold.
             #[cfg(target_os = "macos")]
-            menu(&handle)?;
+            if import.is_some() {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            } else {
+                menu(&handle)?;
+            }
 
             // Hidden until it has its size, so it does not open small and then
-            // jump.
-            if let Some(window) = handle.get_webview_window("main") {
+            // jump. From the command line it stays hidden.
+            if import.is_none()
+                && let Some(window) = handle.get_webview_window("main")
+            {
                 zoom_to(&handle, &window, remembered.zoom.unwrap_or(1.0));
                 window.show()?;
                 // After an update Tauri reopens the app in the background
@@ -1115,6 +1266,26 @@ pub fn run() {
                 spawn(check_update(handle.clone()));
             }
 
+            // The import the command line asked for, then the end: with the
+            // code that says how it went. Guarded, so a panic ends the run
+            // with words rather than leaving an app nobody can see or quit.
+            if let Some(options) = import {
+                let app = handle.clone();
+                spawn(async move {
+                    let run = guarded(spawn({
+                        let app = app.clone();
+                        async move { Ok::<_, String>(cli::import(app, options).await) }
+                    }))
+                    .await;
+
+                    let code = run.unwrap_or_else(|reason| {
+                        cli::say(&format!("Rollport {reason}. Nothing more was imported."));
+                        cli::PARTLY
+                    });
+                    app.exit(code)
+                });
+            }
+
             // The listen stream borrows its connection and is not Send, so it
             // cannot live on the shared runtime.
             std::thread::spawn(move || watch(handle));
@@ -1130,6 +1301,9 @@ pub fn run() {
             set_range,
             set_favorites_only,
             set_takes,
+            set_hidden_place,
+            hidden_earlier,
+            sort_hidden,
             set_layout,
             rescan,
             reveal_destination,
@@ -1208,6 +1382,21 @@ mod tests {
         std::fs::write(&file, "{ not json").unwrap();
         assert!(Remembered::read_at(&file).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command the window shows has to be one a terminal takes as it is.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_path_is_one_word_of_a_command() {
+        use super::quoted;
+
+        assert_eq!(quoted("/usr/bin/rollport"), "/usr/bin/rollport");
+        assert_eq!(
+            quoted("/Applications/My Apps/Rollport.app"),
+            "'/Applications/My Apps/Rollport.app'"
+        );
+        assert_eq!(quoted("/home/o'neil/x"), "'/home/o'\\''neil/x'");
+        assert_eq!(quoted("/tmp/$HOME"), "'/tmp/$HOME'");
     }
 
     #[test]

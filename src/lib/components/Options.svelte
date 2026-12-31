@@ -4,6 +4,7 @@
     import ChevronDown from "@lucide/svelte/icons/chevron-down"
     import EyeOff from "@lucide/svelte/icons/eye-off"
     import Lock from "@lucide/svelte/icons/lock"
+    import Hidden from "./Hidden.svelte"
     import Menu from "./Menu.svelte"
     import { ICONS } from "../icons"
     import {
@@ -322,6 +323,9 @@
         </Menu>
         {#if takesTrouble}
             {@render refused(takesTrouble)}
+        {/if}
+        {#if folder.takes.includes("hidden")}
+            <Hidden {folder} {roll} {trigger} />
         {/if}
     </div>
 

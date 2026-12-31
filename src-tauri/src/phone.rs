@@ -32,8 +32,8 @@ use crate::{
     library::{Library, room},
     said,
     state::{
-        Batch, Device, Devices, End, Kind, MUTATIONS, Media, Need, Phase, Print, Progress, Report,
-        Settings, Trouble, Walked, check_name, extension, here, portable, render, stem,
+        Batch, Device, Devices, End, Kind, MUTATIONS, Media, Need, Phase, Place, Print, Progress,
+        Report, Settings, Trouble, Walked, check_name, extension, here, portable, render, stem,
     },
     with,
 };
@@ -1171,6 +1171,8 @@ pub struct Job {
     udid: String,
     destination: PathBuf,
     layout: String,
+    /// Where the folder puts hidden photos.
+    place: Place,
     files: Vec<Media>,
     /// The next file no worker has taken yet.
     cursor: AtomicUsize,
@@ -1204,6 +1206,7 @@ impl Job {
         udid: &str,
         destination: &Path,
         layout: &str,
+        place: Place,
         files: Vec<Media>,
         cancel: Arc<AtomicBool>,
     ) -> Job {
@@ -1224,6 +1227,7 @@ impl Job {
             udid: udid.to_string(),
             destination: destination.to_path_buf(),
             layout: layout.to_string(),
+            place,
             files,
             cursor: AtomicUsize::new(0),
             cancel,
@@ -1232,6 +1236,16 @@ impl Job {
             too_large: AtomicBool::new(false),
             photos: Mutex::new(photos),
         }
+    }
+
+    /// Where this file goes in the folder, by the name the layout gives it:
+    /// only a hidden one is moved by the folder's place for those.
+    fn placed(&self, file: &Media, rendered: &str) -> PathBuf {
+        self.destination.join(if file.hidden {
+            self.place.of(rendered)
+        } else {
+            rendered.to_string()
+        })
     }
 
     fn stopped(&self) -> bool {
@@ -1264,7 +1278,7 @@ impl Job {
             .filter(|other| other.path != file.path)
             .map(|other| {
                 let rendered = render(&self.layout, &other.name, other.taken.naive_local());
-                (self.destination.join(rendered), other)
+                (self.placed(other, &rendered), other)
             })
             .collect();
 
@@ -1341,10 +1355,11 @@ pub async fn copy_all(
         udid,
         destination,
         &saved.layout,
+        saved.hidden_place,
         media,
         cancel.clone(),
     ));
-    let mut tally = Tally::new(&job.files);
+    let mut tally = Tally::new(&job.files, saved.hidden_place.apart());
     let started = Instant::now();
     let mut time_left = TimeLeft::default();
 
@@ -1469,6 +1484,8 @@ async fn fetch(afc: &mut Option<AfcClient>, file: &Media, job: &Job) -> Result<C
 
 /// What a run has done, counted as each file's outcome lands.
 struct Tally<'a> {
+    /// The folder keeps hidden photos apart, so none is shown as a print.
+    veiled: bool,
     /// Photos and videos as `Batch::items` counts them.
     items: usize,
     /// How many files of each of them have still to report, by
@@ -1493,12 +1510,13 @@ struct Tally<'a> {
 }
 
 impl<'a> Tally<'a> {
-    fn new(files: &'a [Media]) -> Tally<'a> {
+    fn new(files: &'a [Media], veiled: bool) -> Tally<'a> {
         let mut files_left: HashMap<String, usize> = HashMap::new();
         for file in files {
             *files_left.entry(file.owner()).or_default() += 1;
         }
         Tally {
+            veiled,
             items: files_left.len(),
             files_left,
             total_bytes: files.iter().map(|file| file.size).sum(),
@@ -1570,7 +1588,7 @@ impl<'a> Tally<'a> {
                 self.landed.push(file);
                 // A Live Photo's clip and an edit have no thumbnail; the
                 // photo stands for them.
-                if !file.rides_along() {
+                if !file.rides_along() && !(self.veiled && file.hidden) {
                     self.latest = Some(file.print());
                 }
                 Ok(true)
@@ -1617,7 +1635,7 @@ impl<'a> Tally<'a> {
 
     fn report(self, udid: &str, seconds: u64, stopped: bool) -> Report {
         let end = ending(self.fatal, self.full, stopped);
-        let landed = Batch::of(self.landed);
+        let landed = Batch::shown(self.landed, self.veiled);
 
         Report {
             imported: landed.items,
@@ -1841,12 +1859,7 @@ pub async fn copy(afc: &mut AfcClient, file: &Media, job: &Job) -> Result<Copied
         });
     }
 
-    let target = destination.join(rendered);
-
-    // A layout with slashes in it means folders that may not exist yet.
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).on_disk("cannot make the folder")?;
-    }
+    let target = job.placed(file, &rendered);
 
     // The CLI named and dated a file by when it was written on the phone, in
     // this computer's zone, so a folder it filled has it under that name: a
@@ -1854,10 +1867,28 @@ pub async fn copy(afc: &mut AfcClient, file: &Media, job: &Job) -> Result<Copied
     // folders know their files by key.)
     let named_before = destination.join(render(layout, name, here(file.mtime).naive_local()));
 
-    if holds(afc, &target, file, job).await?
-        || (named_before != target && holds(afc, &named_before, file, job).await?)
-    {
-        return Ok(Copied::Already);
+    // The folder may also have it where another answer about hidden photos
+    // put it: before the photo was hidden, or before they were kept apart. It
+    // is the same photo there, and a second copy helps nobody.
+    let mut looked = Vec::new();
+    for path in [target.clone(), named_before].into_iter().chain(
+        Place::ALL
+            .iter()
+            .map(|place| destination.join(place.of(&rendered))),
+    ) {
+        if looked.contains(&path) {
+            continue;
+        }
+        if holds(afc, &path, file, job).await? {
+            return Ok(Copied::Already);
+        }
+        looked.push(path);
+    }
+
+    // A layout with slashes in it means folders that may not exist yet. Made
+    // only for a file that is fetched, so no Hidden folder is left empty.
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).on_disk("cannot make the folder")?;
     }
 
     // The disk has refused a file this large already: FAT32 stops at 4 GB.
@@ -2080,7 +2111,7 @@ fn may_hold(path: &Path, file: &Media) -> bool {
 /// settable creation date. Windows asks only for the right to change its
 /// attributes: asking to write it is refused while OneDrive, the indexer or
 /// a virus scanner has the new file open.
-fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
+pub fn stamp(path: &Path, when: chrono::DateTime<chrono::FixedOffset>) -> std::io::Result<()> {
     let mut options = fs::File::options();
     options.write(true);
 
@@ -2154,20 +2185,27 @@ pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
 /// moment apart both hear yes, and the second one lands on the first one's
 /// photo. Creating it is the question and the answer in one step.
 fn take(name: PathBuf) -> Result<Option<PathBuf>, Failed> {
+    reserve(&name)
+        .map(|taken| taken.then_some(name))
+        .on_disk("cannot write the file")
+}
+
+/// Make the file, if nothing is there: whether the name is ours now.
+pub fn reserve(name: &Path) -> std::io::Result<bool> {
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&name)
+        .open(name)
     {
-        Ok(_) => Ok(Some(name)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-        Err(e) => Err(e).on_disk("cannot write the file"),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
 /// The name with `_n` before its extension: the n-th to want it. The first
 /// keeps it as it is.
-fn suffixed(target: &Path, n: usize) -> PathBuf {
+pub fn suffixed(target: &Path, n: usize) -> PathBuf {
     if n == 0 {
         return target.to_path_buf();
     }
@@ -2589,7 +2627,7 @@ mod tests {
 
     #[test]
     fn a_file_is_lost_only_while_the_run_goes_on() {
-        let mut lost = Tally::new(&[]);
+        let mut lost = Tally::new(&[], false);
         lost.lose("IMG_0001.HEIC", "timed out".into(), false);
         lost.lose("IMG_0002.HEIC", "gone".into(), false);
         lost.lose("IMG_0003.HEIC", "stopped".into(), true);
@@ -2603,9 +2641,50 @@ mod tests {
             ]
         );
 
-        let mut stopped = Tally::new(&[]);
+        let mut stopped = Tally::new(&[], false);
         stopped.crashed(true);
         assert!(stopped.report("", 0, true).trouble.is_none());
+    }
+
+    /// Only a hidden file goes to the folder's place for those, and a hidden
+    /// Live Photo's two files share one name there.
+    #[test]
+    fn only_a_hidden_file_goes_to_the_hidden_folder() {
+        let dir = std::env::temp_dir().join(format!("rollport-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Hidden")).unwrap();
+        let plain = Media::at("/DCIM/100APPLE/IMG_0001.HEIC", "2026-09-02 15:04:11");
+        let hidden = |path: &str| Media {
+            hidden: true,
+            ..Media::at(path, "2026-09-02 15:04:11")
+        };
+        let still = hidden("/DCIM/100APPLE/IMG_0002.HEIC");
+        let clip = hidden("/DCIM/100APPLE/IMG_0002.MOV");
+        let files = vec![plain.clone(), still.clone(), clip.clone()];
+        let job = Job::new("", &dir, "{name}", Place::Folder, files, Arc::default());
+
+        assert_eq!(job.placed(&plain, "a/b.jpg"), dir.join("a/b.jpg"));
+        assert_eq!(job.placed(&still, "a/b.jpg"), dir.join("Hidden/a/b.jpg"));
+
+        // The clip's name is taken in the Hidden folder, so neither has it.
+        fs::write(dir.join("Hidden/IMG_0002.MOV"), b"another").unwrap();
+        for file in [&still, &clip] {
+            let named = job.claim(file, job.placed(file, &file.name)).unwrap();
+            let name = file.name.replace('.', "_1.");
+            assert_eq!(named, dir.join("Hidden").join(name));
+        }
+
+        // Nor is it one of the prints of an import that keeps it apart.
+        let media = [plain, still];
+        let mut tally = Tally::new(&media, true);
+        for file in &media {
+            tally.land(file, Ok(Copied::Fetched), false, |_| Ok(()));
+        }
+        assert_eq!(tally.latest.as_ref().unwrap().name, "IMG_0001.HEIC");
+        let report = tally.report("", 0, false);
+        assert_eq!((report.imported, report.newest.len()), (2, 1));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Learned on real phones; each answer is a different thing to tell the
@@ -2785,7 +2864,14 @@ mod tests {
             fs::write(dir.join(taken), [0; 7]).unwrap();
 
             let files = pair("100APPLE");
-            let job = Job::new("", &dir, "{name}", files.to_vec(), Arc::default());
+            let job = Job::new(
+                "",
+                &dir,
+                "{name}",
+                Place::With,
+                files.to_vec(),
+                Arc::default(),
+            );
             let second = 1 - first;
             assert_eq!(
                 named(&job, &files[first]),
@@ -2807,7 +2893,7 @@ mod tests {
             b_still.clone(),
             b_clip.clone(),
         ];
-        let job = Job::new("", &dir, "{name}", all, Arc::default());
+        let job = Job::new("", &dir, "{name}", Place::With, all, Arc::default());
         assert_eq!(named(&job, &a_still), "IMG_0001.HEIC");
         assert_eq!(named(&job, &b_clip), "IMG_0001_1.MOV");
         assert_eq!(named(&job, &a_clip), "IMG_0001.MOV");
@@ -2824,6 +2910,7 @@ mod tests {
             "",
             &dir,
             "{name}",
+            Place::With,
             vec![still, clip.clone()],
             Arc::default(),
         );
@@ -3578,7 +3665,7 @@ mod tests {
         let copied = copy(
             &mut afc,
             &file,
-            &Job::new("", &dir, layout, Vec::new(), Arc::default()),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(copied, Ok(Copied::Fetched)), "{copied:?}");
@@ -3592,7 +3679,7 @@ mod tests {
         let again = copy(
             &mut afc,
             &file,
-            &Job::new("", &dir, layout, Vec::new(), Arc::default()),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(again, Ok(Copied::Already)));
@@ -3609,7 +3696,7 @@ mod tests {
         let filled = copy(
             &mut afc,
             &file,
-            &Job::new("", &dir, layout, Vec::new(), Arc::default()),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         eprintln!("0.1.0 named it {}", before.display());
@@ -3645,7 +3732,7 @@ mod tests {
         let copied = copy(
             &mut afc,
             edit,
-            &Job::new("", &dir, layout, Vec::new(), Arc::default()),
+            &Job::new("", &dir, layout, Place::With, Vec::new(), Arc::default()),
         )
         .await;
         assert!(matches!(copied, Ok(Copied::Fetched)), "{copied:?}");
@@ -3731,7 +3818,7 @@ mod tests {
             tallied("IMG_0004.HEIC", Kind::Photo),
             tallied("IMG_0005.HEIC", Kind::Photo),
         ];
-        let mut tally = Tally::new(&files);
+        let mut tally = Tally::new(&files, false);
         assert_eq!(tally.items, 5);
         let recorded = std::cell::RefCell::new(Vec::new());
         let record = |file: &Media| {
@@ -3783,7 +3870,7 @@ mod tests {
         );
 
         // A folder that will not take a file, or its record, ends the run.
-        let mut broken = Tally::new(&files);
+        let mut broken = Tally::new(&files, false);
         assert!(broken.land(
             &files[0],
             Err(Failed::Folder("read-only".into())),
@@ -3791,7 +3878,7 @@ mod tests {
             |_| Ok(())
         ));
         assert_eq!(broken.fatal.as_deref(), Some("read-only"));
-        let mut unrecorded = Tally::new(&files);
+        let mut unrecorded = Tally::new(&files, false);
         assert!(
             unrecorded.land(&files[0], Ok(Copied::Fetched), false, |_| Err(
                 "disk I/O error".into()

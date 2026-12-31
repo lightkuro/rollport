@@ -217,6 +217,7 @@ function demo() {
             layout: "{taken:%Y-%m-%d_%H-%M-%S}_{name}",
             example: "2026-09-02_15-04-11_IMG_0001.HEIC",
             takes: EVERYTHING,
+            hiddenPlace: "with",
         },
         roll: null,
         run: null,
@@ -488,6 +489,18 @@ function demo() {
                 flow = { ...flow, folder: { ...flow.folder, takes } }
                 recount()
             },
+            // The demo's camera roll has no hidden photos: the answer is
+            // kept and changes nothing that is counted or moved.
+            set_hidden_place: ({ place }) => {
+                if (flow.folder.folder !== "known") return
+                flow = {
+                    ...flow,
+                    folder: { ...flow.folder, hiddenPlace: place },
+                }
+                publish(flow)
+            },
+            hidden_earlier: () => null,
+            sort_hidden: () => null,
             // The demo has no newer version, and the page its own size.
             install_update: () => null,
             cancel_update: () => null,

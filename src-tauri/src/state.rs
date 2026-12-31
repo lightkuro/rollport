@@ -115,7 +115,14 @@ pub struct Print {
 const PRINTS: usize = 3;
 
 impl Batch {
+    #[cfg(test)]
     pub fn of<'a>(media: impl IntoIterator<Item = &'a Media>) -> Batch {
+        Batch::shown(media, false)
+    }
+
+    /// The same count, with no hidden photo among its prints when `veiled`:
+    /// a folder that keeps those apart does not put one on the screen.
+    pub fn shown<'a>(media: impl IntoIterator<Item = &'a Media>, veiled: bool) -> Batch {
         // Each item is what it holds: its photo or video, else its clip,
         // else its edit. The first of the best kind leads.
         let rank = |file: &Media| u8::from(file.rides_along()) + u8::from(file.is_edit());
@@ -152,7 +159,12 @@ impl Batch {
             bytes,
             kinds,
             edits,
-            newest: leads.iter().take(PRINTS).map(|file| file.print()).collect(),
+            newest: leads
+                .iter()
+                .filter(|file| !(veiled && file.hidden))
+                .take(PRINTS)
+                .map(|file| file.print())
+                .collect(),
         }
     }
 }
@@ -358,7 +370,7 @@ fn fits(file: &Media, takes: Takes, range: Range, today: chrono::NaiveDate) -> b
 }
 
 /// Photos and videos, as `Batch::items` counts them.
-fn items<'a>(media: impl IntoIterator<Item = &'a Media>) -> usize {
+pub fn items<'a>(media: impl IntoIterator<Item = &'a Media>) -> usize {
     media
         .into_iter()
         .map(Media::owner)
@@ -425,6 +437,14 @@ impl Walked {
             .iter()
             .filter(move |file| !favorites_only || (self.favorites_available && file.favorite))
     }
+}
+
+/// What sorting earlier imports goes by, taken under the lock: the folder,
+/// where it keeps hidden photos, and the hidden files of the camera roll.
+pub struct Sorting {
+    pub path: PathBuf,
+    pub place: Place,
+    pub media: Vec<Media>,
 }
 
 /// What a copy needs, taken under the lock when it starts.
@@ -775,6 +795,56 @@ impl<'de> Deserialize<'de> for Takes {
     }
 }
 
+/// The folder hidden photos go in, where a folder keeps them apart.
+const HIDDEN_FOLDER: &str = "Hidden";
+
+/// Where a folder that takes the Hidden album puts its photos and videos.
+/// Whether it takes them at all is `Takes::hidden`. The words are written in
+/// folders: never change one.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Place {
+    /// With the rest, where the layout puts any photo.
+    #[default]
+    With,
+    /// `Hidden/2026/09/IMG_0001.HEIC`: one Hidden folder, laid out inside as
+    /// the folder itself is.
+    Folder,
+    /// `2026/09/Hidden/IMG_0001.HEIC`: a Hidden folder in each folder the
+    /// layout makes. One that makes none has the one Hidden folder.
+    Inside,
+}
+
+impl Place {
+    pub const ALL: [Place; 3] = [Place::With, Place::Folder, Place::Inside];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::With => "with",
+            Place::Folder => "folder",
+            Place::Inside => "inside",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Place> {
+        Place::ALL.into_iter().find(|place| place.name() == name)
+    }
+
+    /// Where a hidden photo goes, from the name the layout gives it.
+    pub fn of(self, rendered: &str) -> String {
+        match (self, rendered.rsplit_once('/')) {
+            (Place::With, _) => rendered.to_string(),
+            (Place::Inside, Some((folder, name))) => format!("{folder}/{HIDDEN_FOLDER}/{name}"),
+            (Place::Folder | Place::Inside, _) => format!("{HIDDEN_FOLDER}/{rendered}"),
+        }
+    }
+
+    /// Hidden photos are kept from the rest, on the disk and in the window.
+    pub fn apart(self) -> bool {
+        self != Place::With
+    }
+}
+
 /// A path as it should be read: `~/Pictures/Camera`, not the whole thing.
 /// Git Bash sets HOME to somewhere else on Windows, so the home is asked of
 /// the system, and the separator is the system's.
@@ -1088,12 +1158,15 @@ pub struct FolderFacts {
 pub struct Settings {
     pub layout: String,
     pub takes: Takes,
+    /// Where the photos of the Hidden album go, when it takes them.
+    pub hidden_place: Place,
 }
 
 /// One choice saved with a folder.
 pub enum Setting {
     Layout(String),
     Takes(Takes),
+    HiddenPlace(Place),
 }
 
 /// What a new library starts with.
@@ -1102,6 +1175,7 @@ impl Default for Settings {
         Settings {
             layout: default_layout(),
             takes: Takes::EVERYTHING,
+            hidden_place: Place::With,
         }
     }
 }
@@ -1171,6 +1245,8 @@ pub enum FolderView {
         /// what it does before the first import freezes it.
         example: String,
         takes: Takes,
+        /// Where the Hidden album goes, when it takes it.
+        hidden_place: Place,
     },
 }
 
@@ -1577,7 +1653,7 @@ impl State {
                 }
             }
             Setting::Takes(takes) if !takes.any() => return Ok(None),
-            Setting::Takes(_) => {}
+            Setting::Takes(_) | Setting::HiddenPlace(_) => {}
         }
 
         Ok(Some(path.clone()))
@@ -1596,6 +1672,7 @@ impl State {
         match setting {
             Setting::Layout(layout) => facts.settings.layout = shown(&layout),
             Setting::Takes(takes) => facts.settings.takes = takes,
+            Setting::HiddenPlace(place) => facts.settings.hidden_place = place,
         }
         self.run = None;
     }
@@ -1786,7 +1863,7 @@ impl State {
     /// Until Photos is read, the photo just found could be hidden or
     /// outside the requested favorites.
     fn shows_while_reading(&self) -> bool {
-        self.takes().hidden() && !self.favorites_only
+        self.shows_hidden() && !self.favorites_only
     }
 
     /// The count so far, or the full count while the walk checks the rest.
@@ -1896,7 +1973,7 @@ impl State {
                 self.shows_while_reading() && announced.iter().any(|file| file == path)
             }
             Some(Roll::Done(walked)) => {
-                let hidden = self.takes().hidden();
+                let hidden = self.shows_hidden();
                 (hidden || walked.undated.is_none())
                     && walked
                         .selected(self.favorites_only)
@@ -2010,8 +2087,8 @@ impl State {
         };
 
         // Without Photos' record, a folder that leaves hidden photos on
-        // the iPhone would get them with the rest.
-        if walked.undated.is_some() && !facts.settings.takes.hidden() {
+        // the iPhone, or keeps them apart, would get them with the rest.
+        if walked.undated.is_some() && !self.shows_hidden() {
             return None;
         }
 
@@ -2183,6 +2260,54 @@ impl State {
             .map_or(Takes::EVERYTHING, |facts| facts.settings.takes)
     }
 
+    /// Hidden photos are nothing special to the folder in use: it takes them
+    /// with the rest, so the window shows them with the rest.
+    fn shows_hidden(&self) -> bool {
+        self.takes().hidden()
+            && !self
+                .folder
+                .facts()
+                .is_some_and(|facts| facts.settings.hidden_place.apart())
+    }
+
+    /// What there is to go by for moving hidden photos imported earlier to
+    /// where the folder keeps them now. None while busy, before the camera
+    /// roll is read, and when Photos' record could not be: then nobody knows
+    /// which photos are hidden. None too in a folder with no place of its own
+    /// for them, and in one that has imported nothing.
+    pub fn sortable(&self) -> Option<Sorting> {
+        let (false, Some(Roll::Done(walked)), Folder::Known { path, facts }) =
+            (self.busy(), self.roll(), &self.folder)
+        else {
+            return None;
+        };
+        let Settings {
+            takes,
+            hidden_place: place,
+            ..
+        } = facts.settings;
+
+        if walked.undated.is_some()
+            || !takes.hidden()
+            || !place.apart()
+            || facts.keys.is_empty()
+            || !walked.media.iter().any(|file| file.hidden)
+        {
+            return None;
+        }
+
+        Some(Sorting {
+            path: path.clone(),
+            place,
+            media: walked
+                .media
+                .iter()
+                .filter(|file| file.hidden)
+                .cloned()
+                .collect(),
+        })
+    }
+
     /// The roll of the phone we are on.
     fn roll(&self) -> Option<&Roll> {
         self.phone.as_ref()?.roll.as_ref()
@@ -2278,8 +2403,9 @@ impl State {
         let inside = |file: &&Media, takes: Takes| fits(file, takes, range, today);
 
         // Without Photos' record any photo could be a hidden one, so a folder
-        // that leaves those on the iPhone shows none.
-        let unsure = undated && !takes.hidden();
+        // that leaves those on the iPhone, or keeps them apart, shows none.
+        let veiled = !self.shows_hidden();
+        let unsure = undated && veiled;
         let shown = |mut batch: Batch| {
             if unsure {
                 batch.newest.clear();
@@ -2288,13 +2414,15 @@ impl State {
         };
 
         RollView::Done {
-            all: shown(Batch::of(
+            all: shown(Batch::shown(
                 walked
                     .selected(self.favorites_only)
                     .filter(|file| inside(file, takes)),
+                veiled,
             )),
-            new: shown(Batch::of(
+            new: shown(Batch::shown(
                 fresh.iter().copied().filter(|file| inside(file, takes)),
+                veiled,
             )),
             undated,
             favorites_available: walked.favorites_available,
@@ -2335,6 +2463,7 @@ impl State {
                 layout: facts.settings.layout.clone(),
                 example: render(&facts.settings.layout, "IMG_0001.HEIC", specimen()),
                 takes: facts.settings.takes,
+                hidden_place: facts.settings.hidden_place,
             },
         }
     }
@@ -4774,6 +4903,15 @@ mod tests {
         facts
     }
 
+    /// A folder that takes the Hidden album and puts it here, and has taken
+    /// these files.
+    fn apart(place: Place, keys: HashSet<Key>) -> FolderFacts {
+        let mut facts = folder(keys);
+        facts.settings.takes = Takes::EVERYTHING.with_hidden(true);
+        facts.settings.hidden_place = place;
+        facts
+    }
+
     /// One photo anybody may see, and a newer one from the Hidden album.
     fn roll_with_a_hidden_photo() -> Vec<Media> {
         vec![
@@ -4810,6 +4948,128 @@ mod tests {
         let import = state.start_import().expect("the copy should start");
         let paths: Vec<&str> = import.media.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(paths, ["/DCIM/100APPLE/IMG_0001.HEIC"]);
+    }
+
+    #[test]
+    fn a_hidden_photo_goes_where_the_folder_puts_those() {
+        let month = "2026/09/IMG_0001.HEIC";
+        assert_eq!(Place::With.of(month), month);
+        assert_eq!(Place::Folder.of(month), "Hidden/2026/09/IMG_0001.HEIC");
+        assert_eq!(Place::Inside.of(month), "2026/09/Hidden/IMG_0001.HEIC");
+        // A layout that makes no folders has one place to put them.
+        assert_eq!(Place::Folder.of("IMG_1.HEIC"), "Hidden/IMG_1.HEIC");
+        assert_eq!(Place::Inside.of("IMG_1.HEIC"), "Hidden/IMG_1.HEIC");
+
+        for place in Place::ALL {
+            assert!(check_name(&place.of(month)).is_ok());
+            assert_eq!(Place::named(place.name()), Some(place));
+        }
+        assert_eq!(Place::named("something newer"), None);
+    }
+
+    /// Kept apart, hidden photos are imported and counted, and never shown:
+    /// not while counting, not as a print, and not when asked for by name.
+    #[test]
+    fn hidden_photos_kept_apart_are_imported_and_not_shown() {
+        for place in [Place::Folder, Place::Inside] {
+            let mut state = state(vec![phone("a")]);
+            open(&mut state, apart(place, HashSet::new()));
+            let at = ticket(&state);
+            let latest = Some("/DCIM/100APPLE/IMG_0002.HEIC".to_string());
+            state.roll_seen(at, 100, latest, Phase::Counting);
+            assert!(!state.shows("a", "/DCIM/100APPLE/IMG_0002.HEIC"));
+            assert!(matches!(
+                state.view().roll,
+                Some(RollView::Reading { latest: None, .. })
+            ));
+
+            read(&mut state, roll_with_a_hidden_photo());
+            let new = fresh(&state);
+            assert_eq!(new.items, 2);
+            let prints: Vec<_> = new.newest.iter().map(|print| &*print.name).collect();
+            assert_eq!(prints, ["IMG_0001.HEIC"]);
+            assert!(state.shows("a", "/DCIM/100APPLE/IMG_0001.HEIC"));
+            assert!(!state.shows("a", "/DCIM/100APPLE/IMG_0002.HEIC"));
+
+            let import = state.start_import().expect("the copy should start");
+            assert_eq!(import.media.len(), 2);
+            assert_eq!(import.settings.hidden_place, place);
+        }
+    }
+
+    /// Without Photos' record, a folder that keeps hidden photos apart would
+    /// put every one of them among the rest.
+    #[test]
+    fn hidden_photos_kept_apart_are_not_imported_unknown() {
+        let mut state = state(vec![phone("a")]);
+        open(&mut state, apart(Place::Folder, HashSet::new()));
+        let at = ticket(&state);
+        state.roll_read(at, Ok(unread_photos(roll_with_a_hidden_photo())));
+        assert!(fresh(&state).newest.is_empty());
+        assert!(state.start_import().is_none());
+
+        change_setting(&mut state, Setting::HiddenPlace(Place::With)).unwrap();
+        assert!(state.start_import().is_some());
+    }
+
+    /// Moving earlier imports goes by what the iPhone says is hidden and by a
+    /// folder with a place for those. Without either, and while a copy runs,
+    /// there is nothing to go by.
+    #[test]
+    fn earlier_imports_are_only_sorted_with_everything_known() {
+        let imported: HashSet<Key> = roll_with_a_hidden_photo().iter().map(key).collect();
+        let ready = |facts: FolderFacts, media: Vec<Media>| {
+            let mut state = state(vec![phone("a")]);
+            open(&mut state, facts);
+            read(&mut state, media);
+            state
+        };
+        let sortable = |state: &State| state.sortable().is_some();
+
+        for place in [Place::Folder, Place::Inside] {
+            let sorting = ready(apart(place, imported.clone()), roll_with_a_hidden_photo())
+                .sortable()
+                .expect("there is something to go by");
+            assert_eq!(sorting.place, place);
+            // Only what the iPhone says is hidden is ever looked for.
+            let paths: Vec<&str> = sorting.media.iter().map(|file| &*file.path).collect();
+            assert_eq!(paths, ["/DCIM/100APPLE/IMG_0002.HEIC"]);
+        }
+
+        // With the rest, or left on the iPhone: nowhere to move them to.
+        let with = apart(Place::With, imported.clone());
+        assert!(!sortable(&ready(with, roll_with_a_hidden_photo())));
+        let mut left = apart(Place::Folder, imported.clone());
+        left.settings.takes = Takes::EVERYTHING;
+        assert!(!sortable(&ready(left, roll_with_a_hidden_photo())));
+        // A folder that imported nothing holds nothing of ours.
+        let new = apart(Place::Folder, HashSet::new());
+        assert!(!sortable(&ready(new, roll_with_a_hidden_photo())));
+        // No hidden photo on the iPhone.
+        let apart_now = || apart(Place::Folder, imported.clone());
+        assert!(!sortable(&ready(
+            apart_now(),
+            vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]
+        )));
+
+        // Before the camera roll is read, and when Photos could not be.
+        let mut unread = state(vec![phone("a")]);
+        open(&mut unread, apart_now());
+        assert!(!sortable(&unread));
+        let at = ticket(&unread);
+        unread.roll_read(at, Ok(unread_photos(roll_with_a_hidden_photo())));
+        assert!(!sortable(&unread));
+
+        // A copy is writing into the folder; the iPhone left.
+        let mut roll = roll_with_a_hidden_photo();
+        roll.push(media("/DCIM/100APPLE/IMG_0003.HEIC", 1));
+        let mut copying = ready(apart_now(), roll);
+        assert!(sortable(&copying));
+        copying.start_import().expect("the copy should start");
+        assert!(!sortable(&copying));
+        let mut gone = ready(apart_now(), roll_with_a_hidden_photo());
+        gone.heard(listed(Vec::new()));
+        assert!(!sortable(&gone));
     }
 
     #[test]
